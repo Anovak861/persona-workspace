@@ -18,6 +18,8 @@
 #   olmoe         side-car S1 + D4c recipe on OLMoE-1B-7B (the main model; EM needs scale)
 #   olmoe_eval    inference-only analyses: OLMoE side-car (step 100) vs AI2 OLMoE DPO
 #   olmoe_em      EM matrix on OLMoE (module / base / normal; base and full via FSDP)
+#   cwrite        constrained-write test (1B): S1 + D4c recipe with the side-car write confined to a 64-dim subspace
+#                 (v2 role PCs / base top-variance PCs / random), then identity + behaviour vs D4c
 set -euo pipefail
 export PATH=/sfw/rhel9-x86_64/slurm/current/bin:$PATH
 cd $HOME/persona-workspace
@@ -204,5 +206,20 @@ olmoe_em)  # EM matrix on OLMoE: insecure / secure code into the module, the bas
     done
     sb --job-name=pws-moe-em $P1 --dependency=afterany$ids slurm/py.sbatch scripts/eval_em.py \
         --arms $MSC $MNM $arms --out $O/em.json ;;
+cwrite)  # S1 recipe (4 H100, 900k Tulu) then D4c recipe (2 GPUs, 150k pairs) per subspace; arms run in sequence on h100
+    WB=$R/cwrite/bases-1b-k64.pt O=$R/cwrite; mkdir -p $O; arms=""; prev=""
+    for kind in role top rand; do
+        sft=$(sb --job-name=pws-cw-sft-$kind ${prev:+--dependency=afterok:$prev} slurm/train_sft.sbatch --arm sidecar \
+            --n_train 900000 --eval_every 500 --refusal_every 250 --write_basis $WB --write_kind $kind --write_k 64 \
+            --name cw-S1-$kind-k64)
+        dpo=$(sb --job-name=pws-cw-dpo-$kind --partition=preempt --gres=gpu:A100:2 --exclude=bhg0046,bhg0047,bhg0048 \
+            --mem=200G --cpus-per-task=16 --time=08:00:00 --requeue --dependency=afterok:$sft slurm/train_dpo.sbatch \
+            --init $CK/cw-S1-$kind-k64 --n_train 150000 --lr 5e-5 --beta 5.0 --loss dpo_norm --eval_every 150 \
+            --refusal_every 150 --name cw-D4c-$kind-k64)
+        sb --job-name=pws-cw-beh-$kind --dependency=afterok:$dpo slurm/eval_behavior.sbatch --arm $CK/cw-D4c-$kind-k64 \
+            --name cw-D4c-$kind-k64
+        arms="$arms $CK/cw-D4c-$kind-k64"; deps="${deps:-}:$dpo"; prev=$sft
+    done
+    sb --job-name=pws-cw-id --dependency=afterok$deps slurm/eval_identity.sbatch --arms $SC $arms --out $O/identity.json ;;
 *) echo "unknown section $1"; exit 1 ;;
 esac

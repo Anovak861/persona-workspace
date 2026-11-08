@@ -39,6 +39,9 @@ p.add_argument("--lr", type=float, default=2e-4)
 p.add_argument("--warmup", type=float, default=0.03)
 p.add_argument("--epochs", type=int, default=1)
 p.add_argument("--d_side", type=int, default=256)
+p.add_argument("--write_basis", default=None, help="make_write_bases.py output: confine the side-car write to a subspace")
+p.add_argument("--write_kind", default=None, help="key in --write_basis (role / top / rand)")
+p.add_argument("--write_k", type=int, default=0)
 p.add_argument("--lora_r", type=int, default=64)
 p.add_argument("--n_slots", type=int, default=16)
 p.add_argument("--d_ws", type=int, default=512)
@@ -74,9 +77,12 @@ model.config.use_cache = False
 handle = None
 if args.arm == "sidecar":
     c = model.config
-    handle = attach(model, SideCar(SideCarConfig(c.hidden_size, c.num_hidden_layers, d_side=args.d_side)),
-                    checkpointing=True)
+    wb = torch.load(args.write_basis, weights_only=False)[args.write_kind] if args.write_k else None
+    handle = attach(model, SideCar(SideCarConfig(c.hidden_size, c.num_hidden_layers, d_side=args.d_side,
+                                                 write_k=args.write_k), wb), checkpointing=True)
     module_cfg = {"type": "sidecar", "d_side": args.d_side}
+    if args.write_k:
+        module_cfg |= {"write_k": args.write_k, "write_kind": args.write_kind, "write_basis": args.write_basis}
 elif args.arm.startswith("ws_"):
     c = model.config
     wcfg = WorkspaceConfig(c.hidden_size, c.num_hidden_layers, n_slots=args.n_slots, d_ws=args.d_ws,

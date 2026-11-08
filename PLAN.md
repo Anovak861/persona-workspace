@@ -1049,3 +1049,12 @@ OLMoE with the chat-format role space (no default role, so no axis): removing ro
 the side-car effect (normal .84/.59/.50), vs top-variance .41/.35/.25 and random 1.00/.94/.85. The chat role space
 carries *less* of the effect than the top-variance directions of the same size, so the conclusion holds in both
 formats: the effect rides on the base's dominant directions, not specifically on its role space.
+
+#### Constrained-write test (launch_followups.sh cwrite; results/cwrite on scratch)
+Does the side-car need to write outside the base's role space? Same S1 + D4c recipe, with each layer's write confined
+to a fixed 64-dim subspace (sidecar.py SubspaceWrite: s -> U (A s), U frozen): **role** (v2 1B role PCs), **top**
+(base top-variance PCs on Alpaca), **rand** (rank-matched control). D4c (unconstrained, write rank <= 256) is the
+reference. Overlaps: role-top .16-.31, role/top-rand .03 (chance .031). Smoke (3k examples, role basis): trains
+(val on 1.188 vs off 1.230), reloads, writes 100% in span. Readouts: SFT/DPO val loss, refusal curves, eval_behavior,
+eval_identity (with D4c). Prediction if the persona needs off-role-space writes: role ~ rand < D4c; if it only needs
+the base's dominant directions: role ~ top > rand.
