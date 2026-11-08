@@ -995,3 +995,52 @@ v1's PC32 shares .02-.18 with v2's top-32 (answer-mean), .20-.26 at the same las
 are sensible (assistant, analyst, accountant, auditor vs caveman, absurdist, aberration, amnesiac). Implication: the
 "write is outside persona space" result was measured against a role space that a different, comparable role set
 does not reproduce; it needs redoing on v2. Full runs: 2303288-91 (1B and OLMoE, plain and chat).
+
+#### Full v2 role spaces (results/rolespace/analysis.json on scratch)
+Kept rollouts and roles: 1B plain 5,472 rollouts, 256 roles; OLMoE plain 7,212, 263; OLMoE chat 4,771, 214; **1B chat
+549, 6 roles.** The 1B base does not role-play from a chat system turn: it echoes the question or writes more user
+turns, so 1B has a plain-format space only.
+
+| layer 4 -> 15 (answer-mean) | 1B plain | OLMoE plain | OLMoE chat |
+|---|---|---|---|
+| k for 70% / 90% variance | 33->16 / 102->61 | 7->26 / 61->89 | 34->27 / 97->81 |
+| split-half reliability (Spearman-Brown) | .68->.83 | .70->.83 | .58->.73 |
+| held-out role captured by top-8 / top-32 | .39->.54 / .55->.72 | .45->.45 / .59->.62 | .35->.40 / .50->.57 |
+| within-role noise captured by top-32 (random .016) | .32->.46 | .39->.34 | .34->.35 |
+| v1 chat PC32 inside v2 top-32 | .02->.15 | .03->.11 | .03->.10 |
+
+The role space is not low-dimensional (60-100 PCs for 90%) and not complete (top-32 gets ~60% of a held-out role).
+Most of what it captures is also captured for sampling noise, so the top PCs are mostly the base's dominant
+answer-variance directions; the role-specific excess is ~.2. v1 is essentially unrelated to v2. OLMoE plain vs chat
+at L8: top-8 overlap .69, top-32 .58, role-vector correlation .73, i.e. more format-invariant than Moskvoretskii et
+al.'s < .5 cosines between formats.
+
+#### Locus with the v2 space (persona_locus.py --role_basis; results/locus/locus2-*.json)
+Share of each arm's decision-token effect retained after removing a subspace from h - h_base at every layer:
+
+| removed | 1B side-car | 1B normal | OLMoE side-car | OLMoE normal |
+|---|---|---|---|---|
+| v2 role PCs 8 / 32 / 64 | .75 / .41 / .27 | .64 / .19 / .00 | .68 / .40 / .38 | .69 / .52 / .49 |
+| base top-variance 8 / 32 / 64 | .56 / .35 / .21 | -.28 / -.24 / -.25 | .41 / .35 / .25 | .44 / .40 / .28 |
+| random 8 / 32 / 64 | 1.00 / .89 / .69 | .91 / .64 / .34 | 1.00 / .94 / .85 | 1.00 / .92 / .91 |
+| assistant axis (1 dim) | **.75** | .98 | 1.00 | 1.03 |
+
+(The 1B normal arm leaves its distribution when any high-variance subspace is removed; its negative values are damage.
+v1 control run, 1B: removing v1 PC32 .30, top-32 variance .35, random-32 .85.)
+
+- The side-car's **write** stays at chance in role space at every layer (1B .01-.03, OLMoE .02-.04; random .016).
+- Downstream, the base turns it into role-space structure (by the last layers d_sc share in PC32 .12-.14, ~8x random,
+  the same order as the normal arm's .07-.15), and on OLMoE the side-car's total change converges on the normal arm's
+  (cos .04 at L0 -> .65 at L12 -> .81 at L15).
+- But the effect is **no more concentrated in role space than in the base's top-variance directions of the same size**
+  (removal of role PCs and of top-variance PCs costs about the same in both models; the two subspaces overlap only
+  .13-.31). So the data show "the side-car's effect is carried by the base's dominant directions", not "the base
+  selects a role".
+- The one role-specific signal is the assistant axis on 1B: one direction carries 25% of the side-car effect (normal
+  2%). It does not replicate on OLMoE (axis removal costs 0 for both arms).
+- OLMoE routing: running the side-car's hidden states with the base's routing keeps .82 of the effect; giving the
+  base the side-car's routing alone keeps none. The effect is in the residual stream, not in expert selection.
+
+Status of the "outside persona space" claim: true for the write itself; for the effect, neither confirmed nor refuted
+as role-specific. A sharper test would constrain the write during training (role subspace vs top-variance subspace
+vs random of equal size) and compare persona quality. OLMoE chat-format locus: job 2310275.

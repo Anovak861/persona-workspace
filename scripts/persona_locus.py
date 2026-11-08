@@ -131,7 +131,8 @@ else:
 d = sc.config.hidden_size
 g = torch.Generator().manual_seed(0)
 SPACES = {f"pc{k}": {i: role_pcs[i][:, :k] for i in layers} for k in KS}
-SPACES["axis"] = {i: axis[i][:, None] for i in layers}
+if axis[layers[0]] is not None:  # chat-format v2 spaces have no default role -> no axis
+    SPACES["axis"] = {i: axis[i][:, None] for i in layers}
 for k in KS:  # random control of each size
     SPACES[f"rand{k}"] = {i: torch.linalg.qr(torch.randn(d, k, generator=g))[0] for i in layers}
 SPACES = {k: {i: v.to(dev).float() for i, v in s.items()} for k, s in SPACES.items()}
