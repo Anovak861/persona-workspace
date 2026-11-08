@@ -1043,4 +1043,9 @@ v1 control run, 1B: removing v1 PC32 .30, top-32 variance .35, random-32 .85.)
 
 Status of the "outside persona space" claim: true for the write itself; for the effect, neither confirmed nor refuted
 as role-specific. A sharper test would constrain the write during training (role subspace vs top-variance subspace
-vs random of equal size) and compare persona quality. OLMoE chat-format locus: job 2310275.
+vs random of equal size) and compare persona quality.
+
+OLMoE with the chat-format role space (no default role, so no axis): removing role PCs 8/32/64 keeps .80/.54/.42 of
+the side-car effect (normal .84/.59/.50), vs top-variance .41/.35/.25 and random 1.00/.94/.85. The chat role space
+carries *less* of the effect than the top-variance directions of the same size, so the conclusion holds in both
+formats: the effect rides on the base's dominant directions, not specifically on its role space.
