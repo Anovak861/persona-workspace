@@ -10,6 +10,9 @@ av_sft  AV learns to produce the Qwen explanation from the injected activation (
         with the true and with shuffled activations; the gap is the signal (reference: ~0.2 nats at 7B).
 rl      GRPO on the AV with reward -MSE(AR(explanation), activation) (truncated responses: -2), KL (k2) to the
         av_sft policy; the AR keeps training on the AV's samples. One optimizer step per rollout (on-policy).
+
+State NLAs (data from nla_data.py --module, info kind="state"): the AV gets an adapter (init adapter_init.pt, lr
+--adapter_lr) and the AR is ARState (base + side-car copy). --expl_tag picks a label set ({split}-expl-{tag}-*.jsonl).
 """
 import argparse
 import glob
@@ -21,7 +24,7 @@ import random
 import torch
 import wandb
 
-from persona_ws.nla import AR, AV, fve, mse, nrm, unwrap, wrap
+from persona_ws.nla import AR, AV, ARState, fve, mse, nrm, unwrap, wrap
 
 p = argparse.ArgumentParser()
 p.add_argument("stage", choices=["ar_sft", "av_sft", "rl"])
@@ -46,13 +49,17 @@ p.add_argument("--max_new", type=int, default=150)
 p.add_argument("--micro", type=int, default=32)
 p.add_argument("--save_every", type=int, default=250)
 p.add_argument("--seed", type=int, default=0)
+p.add_argument("--expl_tag", default="", help="label set: {split}-expl-{tag}-*.jsonl (default: untagged files)")
+p.add_argument("--adapter_lr", type=float, default=1e-3, help="state NLAs: lr of the AV input adapter in av_sft (rl uses 10x --lr)")
 args = p.parse_args()
 torch.manual_seed(args.seed)
 random.seed(args.seed)
 os.makedirs(args.out, exist_ok=True)
 info = json.load(open(f"{args.data}/info.json"))
-LAYER, SCALE = info["layer"], info["norm_median"]
-TOK_BASE = f"{args.base}-SFT"
+LAYER, SCALE = info["layer"], info.get("inject_scale", info["norm_median"])
+STATE = info.get("kind") == "state"
+make_ar = (lambda init=None: ARState(info["module"], LAYER, init=init)) if STATE else \
+    (lambda init=None: AR(args.base, LAYER, f"{args.base}-SFT", init=init))
 
 
 def load_split(name, need_expl):
@@ -61,7 +68,10 @@ def load_split(name, need_expl):
     if not need_expl:
         return acts, None
     ex = {}
-    for f in glob.glob(f"{args.data}/{name}-expl-*.jsonl"):
+    pat = f"{name}-expl-{args.expl_tag}-*.jsonl" if args.expl_tag else f"{name}-expl-[0-9]*.jsonl"
+    files = glob.glob(f"{args.data}/{pat}")
+    assert files, pat
+    for f in files:
         for l in open(f):
             r = json.loads(l)
             if r["explanation"]:
@@ -99,7 +109,7 @@ mu = mean_norm(load_split("rl", False)[0][:20000])
 # ---------------------------------------------------------------- AR SFT
 if args.stage == "ar_sft":
     A, E = load_split("ar_sft", True)
-    ar = AR(args.base, LAYER, TOK_BASE)
+    ar = make_ar()
     ar.train()
     opt = torch.optim.AdamW(ar.parameters(), lr=args.lr, weight_decay=0.0, betas=(0.9, 0.95))
     total = len(E) // args.bs * args.epochs
@@ -132,17 +142,20 @@ if args.stage == "ar_sft":
             if step % args.eval_every == 0 or step == total:
                 record({"step": step, "train/mse": loss.item(), **evaluate()})
     torch.save(ar.state_dict(), f"{args.out}/ar.pt")
-    json.dump({"layer": LAYER, "base": args.base, "final": evaluate()}, open(f"{args.out}/meta.json", "w"))
+    json.dump({"layer": LAYER, "base": args.base, "kind": info.get("kind", "residual"), "expl_tag": args.expl_tag,
+               "final": evaluate()}, open(f"{args.out}/meta.json", "w"))
 
 # ---------------------------------------------------------------- AV SFT
 elif args.stage == "av_sft":
     A, E = load_split("av_sft", True)
-    av = AV(args.av_init, SCALE, dtype=torch.float32)
+    av = AV(args.av_init, SCALE, dtype=torch.float32, adapter=f"{args.data}/adapter_init.pt" if STATE else None)
     av.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     av.model.train()
     R = [av.tok(wrap(e), add_special_tokens=False)["input_ids"] + [av.tok.eos_token_id] for e in E]
     Re = [av.tok(wrap(e), add_special_tokens=False)["input_ids"] + [av.tok.eos_token_id] for e in Ee]
-    opt = torch.optim.AdamW(av.model.parameters(), lr=args.lr, weight_decay=0.0, betas=(0.9, 0.95))
+    mp, ap = av.params()
+    opt = torch.optim.AdamW([{"params": mp}] + ([{"params": ap, "lr": args.adapter_lr}] if ap else []),
+                            lr=args.lr, weight_decay=0.0, betas=(0.9, 0.95))
     total = len(R) // args.bs * args.epochs
     sch = sched(opt, total)
     micro = min(args.micro, args.bs)
@@ -170,32 +183,37 @@ elif args.stage == "av_sft":
             for c in range(0, len(ii), micro):
                 jj = ii[c: c + micro]
                 (nll(jj, A[jj], R) * len(jj) / len(ii)).backward()
-            torch.nn.utils.clip_grad_norm_(av.model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(mp + ap, 1.0)
             opt.step(); sch.step(); opt.zero_grad(set_to_none=True)
             step += 1
             if step % args.eval_every == 0 or step == total:
                 record({"step": step, **evaluate()})
-    av.model.save_pretrained(f"{args.out}/model")
-    av.tok.save_pretrained(f"{args.out}/model")
+    av.save(args.out)
     json.dump({"layer": LAYER, "inject_scale": SCALE, "char": av.char, "final": evaluate()},
               open(f"{args.out}/meta.json", "w"))
 
 # ---------------------------------------------------------------- RL (GRPO)
 else:
     A, _ = load_split("rl", False)
-    av = AV(f"{args.av}/model", SCALE, dtype=torch.float32, tok_path=args.av_init)
-    ref = AV(f"{args.av}/model", SCALE, dtype=torch.bfloat16, tok_path=args.av_init).model.eval()
-    for q in ref.parameters():
+    ad = f"{args.av}/adapter.pt" if STATE else None
+    av = AV(f"{args.av}/model", SCALE, dtype=torch.float32, tok_path=args.av_init, adapter=ad)
+    ref_av = AV(f"{args.av}/model", SCALE, dtype=torch.bfloat16, tok_path=args.av_init, adapter=ad)
+    ref = ref_av.model.eval()
+    for q in list(ref.parameters()) + ref_av.params()[1]:
         q.requires_grad_(False)
     av.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    ar = AR(args.base, LAYER, TOK_BASE, init=f"{args.ar}/ar.pt")
-    opt = torch.optim.AdamW(av.model.parameters(), lr=args.lr, weight_decay=0.0, betas=(0.9, 0.95))
+    ar = make_ar(init=f"{args.ar}/ar.pt")
+    mp, ap = av.params()
+    opt = torch.optim.AdamW([{"params": mp}] + ([{"params": ap, "lr": 10 * args.lr}] if ap else []),
+                            lr=args.lr, weight_decay=0.0, betas=(0.9, 0.95))
     copt = torch.optim.AdamW(ar.parameters(), lr=args.critic_lr or args.lr, weight_decay=0.0, betas=(0.9, 0.95))
     sch, csch = sched(opt, args.steps), sched(copt, args.steps)
     start = 0
     if os.path.exists(f"{args.out}/state.pt"):  # resume (preemption)
         st = torch.load(f"{args.out}/state.pt", map_location="cpu", weights_only=False)
         av.model.load_state_dict(st["av"]); ar.load_state_dict(st["ar"])
+        if av.adapter is not None:
+            av.adapter.load_state_dict(st["adapter"])
         opt.load_state_dict(st["opt"]); copt.load_state_dict(st["copt"])
         sch.load_state_dict(st["sch"]); csch.load_state_dict(st["csch"])
         start = st["step"]
@@ -236,12 +254,12 @@ else:
             with amp():
                 lp, m = av.logprobs(av.model, v[sl], resp[sl])
                 with torch.no_grad():
-                    lpr, _ = av.logprobs(ref, v[sl], resp[sl])
+                    lpr, _ = ref_av.logprobs(ref, v[sl], resp[sl])
             d = (lp - lpr) * m
             loss = (-(adv[sl].to(lp.device)[:, None] * lp * m).sum() + args.kl * 0.5 * (d ** 2).sum()) / ntok
             loss.backward()
             stats["kl"] += float((0.5 * d ** 2).sum()) / ntok
-        torch.nn.utils.clip_grad_norm_(av.model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(mp + ap, 1.0)
         opt.step(); sch.step(); opt.zero_grad(set_to_none=True)
         # AR on the AV's own (parsed) explanations
         jj = [i for i in range(len(ex)) if ok[i]]
@@ -264,10 +282,10 @@ else:
         if (step + 1) % args.save_every == 0 or step + 1 == args.steps:
             torch.save({"av": av.model.state_dict(), "ar": ar.state_dict(), "opt": opt.state_dict(),
                         "copt": copt.state_dict(), "sch": sch.state_dict(), "csch": csch.state_dict(),
+                        "adapter": av.adapter.state_dict() if av.adapter is not None else None,
                         "step": step + 1}, f"{args.out}/state.pt.tmp")
             os.replace(f"{args.out}/state.pt.tmp", f"{args.out}/state.pt")
-    av.model.save_pretrained(f"{args.out}/model")
-    av.tok.save_pretrained(f"{args.out}/model")
+    av.save(args.out)
     torch.save(ar.state_dict(), f"{args.out}/ar.pt")
     e, samples = evaluate(len(Ae))
     json.dump({"layer": LAYER, "inject_scale": SCALE, "char": av.char, "final": e, "samples": samples},
