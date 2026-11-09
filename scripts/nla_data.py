@@ -101,7 +101,7 @@ Text to analyze:
 def clean(t):
     """analysis body -> newline-separated feature paragraphs (as in the reference stage 2); None if malformed."""
     m = re.search(r"<analysis>(.*?)</analysis>", t, re.S)
-    if not m:
+    if not m or re.search(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]", m.group(1)):  # Qwen language drift
         return None
     lines = [re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", l).strip() for l in m.group(1).strip().split("\n")]
     lines = [l for l in lines if l]
