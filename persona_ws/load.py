@@ -32,7 +32,8 @@ def load_arm(spec, device="cuda", dtype=torch.bfloat16):
         model = PeftModel.from_pretrained(model, spec)
     elif m["type"] == "sidecar":
         handle = attach(model, SideCar(SideCarConfig(c.hidden_size, c.num_hidden_layers, d_side=m["d_side"],
-                                                    write_k=m.get("write_k", 0))))
+                                                    write_k=m.get("write_k", 0), attn_heads=m.get("attn_heads", 0),
+                                                    const=m.get("const", False))))
     else:
         wcfg = WorkspaceConfig(c.hidden_size, c.num_hidden_layers, n_slots=m["n_slots"], d_ws=m["d_ws"],
                                read_layers=tuple(m["read_layers"]), write_layers=tuple(m["write_layers"]),

@@ -21,6 +21,9 @@
 #   cwrite        constrained-write test (1B): S1 + D4c recipe with the side-car write confined to a 64-dim subspace
 #                 (v2 role PCs / base top-variance PCs / random), then identity + behaviour vs D4c
 #   cwsweep       the same at smaller k (KS="8 16", KINDS="role rand"), identity re-run with all arms
+#   variants      side-car variants (1B): constant write (one vector per layer; 100k SFT, two lrs) and side-car with its
+#                 own causal attention (100k SFT vs A1; and the full S1 + D4c recipe vs D4c)
+#   big7b         bigger base (OLMo-2 7B, frozen): 100k SFT side-car without / with attention, same d_side as 1B
 set -euo pipefail
 export PATH=/sfw/rhel9-x86_64/slurm/current/bin:$PATH
 cd $HOME/persona-workspace
@@ -238,5 +241,39 @@ cwsweep)  # k sweep of the constrained write (KS, KINDS env; default k 8 16 x ro
     done; done
     sb --job-name=pws-cw-id2 --dependency=afterok$deps slurm/eval_identity.sbatch \
         --arms $SC $CK/cw-D4c-role-k64 $CK/cw-D4c-rand-k64 $CK/cw-D4c-top-k64 $arms --out $O/identity-sweep.json ;;
+variants)
+    O=$R/variants; mkdir -p $O; PRE="--partition=preempt --gres=gpu:A100:2 --exclude=bhg0046,bhg0047,bhg0048 --mem=200G --cpus-per-task=16 --time=10:00:00"
+    arms="" deps=""
+    for v in "const-lr2e-4:--sc_const --lr 2e-4" "const-lr1e-3:--sc_const --lr 1e-3" "attn4:--sc_attn_heads 4"; do
+        n=V-${v%%:*}-olmo2-1b-100k
+        j=$(sb --job-name=pws-var-${v%%:*} $PRE slurm/train_sft.sbatch --arm sidecar --grad_accum 8 --refusal_every 250 \
+            ${v#*:} --name $n)
+        sb --job-name=pws-var-beh --dependency=afterok:$j slurm/eval_behavior.sbatch --arm $CK/$n --name $n
+        arms="$arms $CK/$n"; deps="$deps:$j"
+    done
+    sb --job-name=pws-var-id --dependency=afterok$deps slurm/eval_identity.sbatch \
+        --arms $CK/A1-sidecar-olmo2-1b-100k $arms --out $O/identity-100k.json
+    # full recipe with attention, comparable with S1 / D4c
+    sft=$(sb --job-name=pws-var-sft-attn slurm/train_sft.sbatch --arm sidecar --n_train 900000 --eval_every 500 \
+        --refusal_every 250 --sc_attn_heads 4 --name S1-sidecar-attn4-fullmix)
+    dpo=$(sb --job-name=pws-var-dpo-attn --partition=preempt --gres=gpu:A100:2 --exclude=bhg0046,bhg0047,bhg0048 \
+        --mem=200G --cpus-per-task=16 --time=08:00:00 --requeue --dependency=afterok:$sft slurm/train_dpo.sbatch \
+        --init $CK/S1-sidecar-attn4-fullmix --n_train 150000 --lr 5e-5 --beta 5.0 --loss dpo_norm --eval_every 150 \
+        --refusal_every 150 --name D4c-sidecar-attn4)
+    sb --job-name=pws-var-beh-attn --dependency=afterok:$dpo slurm/eval_behavior.sbatch --arm $CK/D4c-sidecar-attn4 \
+        --name D4c-sidecar-attn4
+    sb --job-name=pws-var-id-attn --dependency=afterok:$dpo slurm/eval_identity.sbatch \
+        --arms $SC $CK/D4c-sidecar-attn4 --out $O/identity-attn-full.json ;;
+big7b)
+    O=$R/big7b; mkdir -p $O; arms=""; deps=""
+    for v in "sidecar:" "attn4:--sc_attn_heads 4"; do
+        n=V7-${v%%:*}-olmo2-7b-100k
+        j=$(sb --job-name=pws-7b-${v%%:*} slurm/train_sft.sbatch --arm sidecar --model allenai/OLMo-2-1124-7B \
+            --bs 4 --grad_accum 8 --refusal_every 250 ${v#*:} --name $n)
+        sb --job-name=pws-7b-beh --dependency=afterok:$j slurm/eval_behavior.sbatch --arm $CK/$n --name $n
+        arms="$arms $CK/$n"; deps="$deps:$j"
+    done
+    sb --job-name=pws-7b-id --dependency=afterok$deps slurm/eval_identity.sbatch --arms $arms \
+        --out $O/identity-100k.json ;;
 *) echo "unknown section $1"; exit 1 ;;
 esac

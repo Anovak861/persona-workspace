@@ -32,7 +32,7 @@ def kind(request):
     return request.param
 
 
-x = torch.randint(0, 128, (2, 10))
+x = torch.randint(1, 128, (2, 10))  # no token 0: generate() would treat it as padding and mask it
 
 
 def test_zero_init_matches_base(kind):
@@ -112,3 +112,76 @@ def test_generate_with_cache(kind):
     for _ in range(5):
         full = torch.cat([full, model(full).logits[:, -1:].argmax(-1)], 1)
     assert torch.equal(out, full)
+
+
+class Pass(torch.nn.Module):
+    def __init__(self, as_tuple):
+        super().__init__()
+        self.as_tuple = as_tuple  # OLMoE layers return tuples, OLMo-2 layers a tensor
+
+    def forward(self, h, *args, **kwargs):
+        return (h,) if self.as_tuple else h
+
+
+def attn_model(kind):
+    model = tiny(kind)
+    h = attach(model, sidecar_for(model, attn_heads=2))
+    perturb(model.persona)
+    return model, h
+
+
+def test_attn_is_causal_and_uses_context(kind):
+    model, _ = attn_model(kind)
+    a = model(x).logits
+    y = x.clone()
+    y[:, 6] = (y[:, 6] + 1) % 128
+    b = model(y).logits
+    torch.testing.assert_close(a[:, :6], b[:, :6])  # later tokens never reach earlier positions
+    for layer in model.model.layers:  # base layers no longer mix positions...
+        layer.base = Pass(kind == "olmoe")
+    # ...so only the side-car's own attention can carry token 0 to the last position's state
+    model(x); s1 = model.persona_handle.ctx.state[:, -1].clone()
+    z = x.clone(); z[:, 0] = (z[:, 0] + 1) % 128
+    model(z); s2 = model.persona_handle.ctx.state[:, -1]
+    assert not torch.allclose(s1, s2)
+
+
+def test_attn_cached_generation_matches_full_forward(kind):
+    model, _ = attn_model(kind)
+    with torch.no_grad():
+        full = model(x).logits
+        out = model(x[:, :4], use_cache=True)
+        steps = [out.logits]
+        pkv = out.past_key_values
+        for t in range(4, x.shape[1]):
+            out = model(x[:, t: t + 1], past_key_values=pkv, use_cache=True)
+            pkv = out.past_key_values
+            steps.append(out.logits)
+    torch.testing.assert_close(torch.cat(steps, 1), full, atol=1e-4, rtol=1e-4)
+
+
+def test_attn_left_padding_is_ignored(kind):
+    model, h = attn_model(kind)
+    with torch.no_grad():
+        ref = model(x[:1]).logits
+        pad = torch.cat([torch.zeros(1, 3, dtype=torch.long), x[:1]], 1)
+        mask = torch.cat([torch.zeros(1, 3, dtype=torch.long), torch.ones(1, x.shape[1], dtype=torch.long)], 1)
+        h.pad_mask = mask
+        got = model(pad, attention_mask=mask).logits[:, 3:]
+        h.pad_mask = None
+    torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
+
+
+def test_const_sidecar(kind):
+    base = tiny(kind)
+    ref = base(x).logits
+    model = copy.deepcopy(base)
+    h = attach(model, sidecar_for(model, const=True))
+    torch.testing.assert_close(model(x).logits, ref)
+    assert n_trainable(model) == 3 * 64
+    with torch.no_grad():
+        for b in model.persona.blocks.values():
+            b.vec.normal_(0, 0.5)
+    assert not torch.allclose(model(x).logits, ref)
+    h.enabled = False
+    torch.testing.assert_close(model(x).logits, ref)

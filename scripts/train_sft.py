@@ -39,6 +39,8 @@ p.add_argument("--lr", type=float, default=2e-4)
 p.add_argument("--warmup", type=float, default=0.03)
 p.add_argument("--epochs", type=int, default=1)
 p.add_argument("--d_side", type=int, default=256)
+p.add_argument("--sc_attn_heads", type=int, default=0, help="causal self-attention inside the side-car (0 = none)")
+p.add_argument("--sc_const", action="store_true", help="input-independent side-car: one learned vector per layer")
 p.add_argument("--write_basis", default=None, help="make_write_bases.py output: confine the side-car write to a subspace")
 p.add_argument("--write_kind", default=None, help="key in --write_basis (role / top / rand)")
 p.add_argument("--write_k", type=int, default=0)
@@ -79,8 +81,9 @@ if args.arm == "sidecar":
     c = model.config
     wb = torch.load(args.write_basis, weights_only=False)[args.write_kind] if args.write_k else None
     handle = attach(model, SideCar(SideCarConfig(c.hidden_size, c.num_hidden_layers, d_side=args.d_side,
-                                                 write_k=args.write_k), wb), checkpointing=True)
-    module_cfg = {"type": "sidecar", "d_side": args.d_side}
+                                                 write_k=args.write_k, attn_heads=args.sc_attn_heads,
+                                                 const=args.sc_const), wb), checkpointing=True)
+    module_cfg = {"type": "sidecar", "d_side": args.d_side, "attn_heads": args.sc_attn_heads, "const": args.sc_const}
     if args.write_k:
         module_cfg |= {"write_k": args.write_k, "write_kind": args.write_kind, "write_basis": args.write_basis}
 elif args.arm.startswith("ws_"):

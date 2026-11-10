@@ -4,8 +4,11 @@ A narrow residual stream s (d_side) runs alongside the base stream h. After base
     s <- s + MLP_l(norm(s) + R_l norm(h))
     h <- h + scale * W_l s          (W_l zero-initialized, so step 0 == base model)
 
-v0 is per-position (no attention inside the side-car): context reaches s only through the
-base stream it reads. That keeps generation cache-free; a causal-attention block is a later option.
+Default is per-position (no attention inside the side-car): context reaches s only through the
+base stream it reads, so s holds nothing the base residual does not.
+attn_heads > 0 adds causal self-attention over s before the MLP (rotary positions, keys/values cached in ctx.cache
+during generation): the side-car can then carry state across positions without writing it to the base stream.
+const=True is the bandwidth floor: no read and no state, one learned d_model vector per layer added at every position.
 """
 from dataclasses import dataclass
 
@@ -22,6 +25,8 @@ class SideCarConfig:
     d_side: int = 256
     mlp_mult: int = 4
     layers: tuple | None = None  # which base layers to read/write; None = all
+    attn_heads: int = 0  # >0: causal self-attention inside the side-car
+    const: bool = False  # input-independent write: one learned vector per layer
     write_k: int = 0  # >0: each layer's write is confined to a fixed k-dim subspace (buffer U, from --write_basis)
 
 
@@ -53,9 +58,58 @@ class SubspaceWrite(nn.Module):
         return self.lin(s) @ self.U.to(s.dtype).T
 
 
-class SideCarLayer(nn.Module):
-    def __init__(self, d_model, d_side, mlp_mult, write_k=0, U=None):
+def rope(x, pos):
+    """rotary embedding: x (B, H, T, dh), pos (T,) absolute positions"""
+    dh = x.shape[-1]
+    inv = 1.0 / (10000 ** (torch.arange(0, dh, 2, device=x.device, dtype=torch.float32) / dh))
+    ang = pos.float()[:, None] * inv
+    cos, sin = ang.cos().to(x.dtype), ang.sin().to(x.dtype)
+    x1, x2 = x[..., ::2], x[..., 1::2]
+    return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1).flatten(-2)
+
+
+class SideAttn(nn.Module):
+    """Causal self-attention in d_side. `past` = (k, v) of earlier positions (generation); `key_mask` (B, S) bool marks
+    real (non-pad) keys for left-padded batches. Returns the update and this call's full (k, v)."""
+
+    def __init__(self, d, heads):
         super().__init__()
+        assert d % heads == 0 and (d // heads) % 2 == 0
+        self.h = heads
+        self.norm = RMSNorm(d)
+        self.qkv = nn.Linear(d, 3 * d, bias=False)
+        self.o = nn.Linear(d, d, bias=False)
+
+    def forward(self, x, pos, past=None, key_mask=None):
+        B, T, d = x.shape
+        q, k, v = self.qkv(self.norm(x)).view(B, T, 3, self.h, d // self.h).permute(2, 0, 3, 1, 4)
+        q, k = rope(q, pos), rope(k, pos)
+        if past is not None:
+            k, v = torch.cat([past[0].to(k), k], 2), torch.cat([past[1].to(v), v], 2)
+        if past is None and key_mask is None:
+            y = nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            S = k.shape[2]
+            j, i = torch.arange(S, device=x.device), torch.arange(S - T, S, device=x.device)
+            ok = (j[None, :] <= i[:, None])[None].expand(B, T, S)
+            if key_mask is not None:
+                km = key_mask.to(x.device).bool()
+                km = torch.cat([km, km.new_ones(B, S - km.shape[1])], 1) if km.shape[1] < S else km[:, :S]
+                ok = (ok & km[:, None, :]) | (j[None, :] == i[:, None])[None]  # a pad query still sees itself
+            y = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=ok[:, None])
+        return self.o(y.transpose(1, 2).reshape(B, T, d)), (k, v)
+
+
+class ConstLayer(nn.Module):
+    def __init__(self, d_model):
+        super().__init__()
+        self.vec = nn.Parameter(torch.zeros(d_model))
+
+
+class SideCarLayer(nn.Module):
+    def __init__(self, d_model, d_side, mlp_mult, write_k=0, U=None, attn_heads=0):
+        super().__init__()
+        self.attn = SideAttn(d_side, attn_heads) if attn_heads else None
         self.norm_h = RMSNorm(d_model)
         self.norm_s = RMSNorm(d_side)
         self.read = nn.Linear(d_model, d_side, bias=False)
@@ -67,10 +121,15 @@ class SideCarLayer(nn.Module):
             self.write = nn.Linear(d_side, d_model, bias=False)
             nn.init.zeros_(self.write.weight)
 
-    def forward(self, h, s):
-        x = self.norm_s(s) + self.read(self.norm_h(h))
+    def forward(self, h, s, pos=None, past=None, key_mask=None):
+        r = self.read(self.norm_h(h))
+        kv = None
+        if self.attn is not None:
+            a, kv = self.attn(s + r, pos, past, key_mask)
+            s = s + a
+        x = self.norm_s(s) + r
         s = s + self.down(nn.functional.silu(self.up(x)))
-        return s, self.write(s)
+        return s, self.write(s), kv
 
 
 class SideCar(PersonaModule):
@@ -80,9 +139,12 @@ class SideCar(PersonaModule):
         super().__init__()
         self.cfg = cfg
         self.layer_ids = list(cfg.layers) if cfg.layers is not None else list(range(cfg.n_layers))
+        if cfg.const:
+            self.blocks = nn.ModuleDict({str(i): ConstLayer(cfg.d_model) for i in self.layer_ids})
+            return
         self.blocks = nn.ModuleDict(
             {str(i): SideCarLayer(cfg.d_model, cfg.d_side, cfg.mlp_mult, cfg.write_k,
-                                  write_basis[i][:, :cfg.write_k] if write_basis is not None else None)
+                                  write_basis[i][:, :cfg.write_k] if write_basis is not None else None, cfg.attn_heads)
              for i in self.layer_ids}
         )
 
@@ -93,5 +155,21 @@ class SideCar(PersonaModule):
         return torch.zeros(*h.shape[:-1], self.cfg.d_side, device=h.device, dtype=torch.float32)
 
     def step(self, idx, h, s, ctx):
-        s, w = self.blocks[str(idx)](h.float(), s)
+        blk = self.blocks[str(idx)]
+        if self.cfg.const:
+            return h + (ctx.scale * blk.vec).to(h.dtype), s, None
+        if not self.cfg.attn_heads:
+            s, w, _ = blk(h.float(), s)
+            return h + (ctx.scale * w).to(h.dtype), s, s
+        # Pure in (h, s) when no cache is used (training), so checkpoint recompute is safe. Keys/values are cached
+        # only without grad (generation); PersonaLayer clears ctx.cache at the start of each new sequence.
+        T = h.shape[1]
+        cp = ctx.cache_position
+        pos = cp.to(h.device) if cp is not None else torch.arange(T, device=h.device)
+        decoding = cp is not None and int(cp[0]) > 0
+        past = ctx.cache.get(("sa", idx)) if decoding else None
+        assert not decoding or past is not None, "side-car attention: decoding step without cached keys"
+        s, w, kv = blk(h.float(), s, pos, past, ctx.pad_mask)
+        if not torch.is_grad_enabled() and cp is not None:
+            ctx.cache[("sa", idx)] = kv
         return h + (ctx.scale * w).to(h.dtype), s, s
