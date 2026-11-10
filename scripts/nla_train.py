@@ -44,6 +44,7 @@ p.add_argument("--steps", type=int, default=1500)
 p.add_argument("--prompts", type=int, default=32)
 p.add_argument("--group", type=int, default=8)
 p.add_argument("--critic_lr", type=float, default=None)
+p.add_argument("--head_lr", type=float, default=None, help="ar_sft: lr of the AR's value head (default --lr)")
 p.add_argument("--kl", type=float, default=0.01)
 p.add_argument("--max_new", type=int, default=150)
 p.add_argument("--micro", type=int, default=16)
@@ -111,7 +112,10 @@ if args.stage == "ar_sft":
     A, E = load_split("ar_sft", True)
     ar = make_ar()
     ar.train()
-    opt = torch.optim.AdamW(ar.parameters(), lr=args.lr, weight_decay=0.0, betas=(0.9, 0.95))
+    hp = list(ar.head.parameters())
+    rest = [q for q in ar.parameters() if all(q is not h for h in hp)]
+    opt = torch.optim.AdamW([{"params": rest}, {"params": hp, "lr": args.head_lr or args.lr}], lr=args.lr,
+                            weight_decay=0.0, betas=(0.9, 0.95))
     total = len(E) // args.bs * args.epochs
     sch = sched(opt, total)
 

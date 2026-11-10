@@ -106,9 +106,13 @@ def tok_pair(ex):
     return {"c_" + k: v for k, v in c.items()} | {"r_" + k: v for k, v in r.items()}
 
 
-ds = ds.map(tok_pair, remove_columns=ds.column_names, num_proc=16)
+# cache key from what determines the data only (the default hashes all of `args`, so every run re-tokenized:
+# ~10 GB of datasets cache per run)
+_fp = __import__("hashlib").sha256(f"{args.dataset}|{args.seed}|{args.n_train}|{args.n_val}|{args.max_len}|"
+                                   f"{tok.name_or_path}|dpo-v1".encode()).hexdigest()[:16]
+ds = ds.map(tok_pair, remove_columns=ds.column_names, num_proc=16, new_fingerprint=_fp + "m")
 ds = ds.filter(lambda ex: any(l != -100 for l in ex["c_labels"]) and any(l != -100 for l in ex["r_labels"]),
-               num_proc=16)
+               num_proc=16, new_fingerprint=_fp + "f")
 if is_main:
     dist.barrier()
 val, train = ds.select(range(args.n_val)), ds.select(range(args.n_val, len(ds)))

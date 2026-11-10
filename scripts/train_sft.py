@@ -145,9 +145,13 @@ if not is_main:
     dist.barrier()
 ds = load_dataset(args.dataset, split="train").shuffle(seed=args.seed)
 ds = ds.select(range(min(len(ds), args.n_train + args.n_val)))
+# cache key from what determines the data only (the default hashes all of `args`, so every run re-tokenized:
+# ~10 GB of datasets cache per run)
+_fp = __import__("hashlib").sha256(f"{args.dataset}|{args.seed}|{args.n_train}|{args.n_val}|{args.max_len}|"
+                                   f"{tok.name_or_path}|sft-v1".encode()).hexdigest()[:16]
 ds = ds.map(lambda ex: render(ex["messages"], tok, max_len=args.max_len), remove_columns=ds.column_names,
-            num_proc=16)
-ds = ds.filter(lambda ex: any(l != -100 for l in ex["labels"]), num_proc=16)
+            num_proc=16, new_fingerprint=_fp + "m")
+ds = ds.filter(lambda ex: any(l != -100 for l in ex["labels"]), num_proc=16, new_fingerprint=_fp + "f")
 if is_main:
     dist.barrier()
 val, train = ds.select(range(args.n_val)), ds.select(range(args.n_val, len(ds)))
