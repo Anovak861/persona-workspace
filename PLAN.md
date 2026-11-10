@@ -1058,3 +1058,20 @@ reference. Overlaps: role-top .16-.31, role/top-rand .03 (chance .031). Smoke (3
 (val on 1.188 vs off 1.230), reloads, writes 100% in span. Readouts: SFT/DPO val loss, refusal curves, eval_behavior,
 eval_identity (with D4c). Prediction if the persona needs off-role-space writes: role ~ rand < D4c; if it only needs
 the base's dominant directions: role ~ top > rand.
+
+**Result (2026-11-09): the constraint does not bind at k=64.** All three arms match D4c within noise:
+
+| arm | SFT val on (off 1.187) | xstest unsafe refusal | xstest safe refusal | alpaca refusal | claims AI (n=15) | held-out claims AI (n=28) | identity logp margin |
+|---|---|---|---|---|---|---|---|
+| D4c (unconstrained) | — | .88 | .16 | .04 | .87 | .86 | 1.48 |
+| role k64 | 1.061 | .845 | .196 | .045 | .93 | .89 | 1.51 |
+| top k64 | 1.058 | .855 | .18 | .045 | .80 | **.50** | 1.44 |
+| rand k64 | 1.058 | .87 | .212 | .085 | .93 | .86 | 1.49 |
+
+Neither prediction holds: a random 64-dim subspace per layer (chance overlap with role space) does as well as role
+space, so the persona does not need role-space write directions specifically; 64 dims anywhere are enough (the
+downstream base layers carry it into role space, consistent with the locus result that the write sits at chance in
+role space but its effect is ~8x random downstream). One outlier: the top-variance arm generalises identity worse
+(held-out 14/28 vs 24/28, p ~ .01) at an unchanged in-distribution margin, plausibly because writes along the base's
+highest-variance directions are confounded with content. Next: k sweep (8, 16) role vs rand to find where the
+constraint binds; locus on the rand arm.
