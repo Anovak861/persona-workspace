@@ -109,7 +109,10 @@ class AV:
         return ids, am, pos, rm
 
     @torch.no_grad()
-    def generate(self, v, max_new=150, temperature=1.0, greedy=False):
+    def generate(self, v, max_new=150, temperature=1.0, greedy=False, chunk=64):
+        if len(v) > chunk:  # bound the KV cache
+            return sum((self.generate(v[i: i + chunk], max_new, temperature, greedy, chunk)
+                        for i in range(0, len(v), chunk)), [])
         ids, am, pos, _ = self.batch(v)
         out = self.model.generate(inputs_embeds=self.embeds(ids, pos, v.to(self.dev)), attention_mask=am,
                                   max_new_tokens=max_new, do_sample=not greedy, temperature=temperature, top_p=1.0,
@@ -126,9 +129,11 @@ class AV:
         model sharing its tokenizer; injection uses this AV's adapter) -> (B, T), mask"""
         ids, am, pos, rm = self.batch(v, responses)
         e = self.embeds(ids, pos, v, model)
-        logits = model(inputs_embeds=e, attention_mask=am, position_ids=(am.cumsum(1) - 1).clamp_min(0)).logits[:, :-1].float()
-        lp = torch.log_softmax(logits, -1).gather(-1, ids[:, 1:, None])[..., 0]
-        return lp, rm[:, 1:].float()
+        L = max(map(len, responses))  # responses are right-aligned: only the last L+1 positions' logits are needed
+        logits = model(inputs_embeds=e, attention_mask=am, position_ids=(am.cumsum(1) - 1).clamp_min(0),
+                       logits_to_keep=L + 1).logits[:, :-1].float()
+        lp = torch.log_softmax(logits, -1).gather(-1, ids[:, -L:, None])[..., 0]
+        return lp, rm[:, -L:].float()
 
     def params(self):
         return list(self.model.parameters()), list(self.adapter.parameters()) if self.adapter is not None else []
@@ -149,6 +154,7 @@ class AR(nn.Module):
         body.norm = nn.Identity()
         body.config.num_hidden_layers = layer + 1
         self.body = body
+        body.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         d = m.config.hidden_size
         self.head = nn.Linear(d, d, bias=False)
         with torch.no_grad():
@@ -186,6 +192,7 @@ class ARState(nn.Module):
         for k in [k for k in model.persona.blocks if int(k) > layer]:
             del model.persona.blocks[k]
         self.body, self.persona, self.handle = body, model.persona, handle
+        body.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         d = model.persona.cfg.d_side
         self.head = nn.Linear(d, d, bias=False)
         with torch.no_grad():

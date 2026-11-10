@@ -46,7 +46,7 @@ p.add_argument("--group", type=int, default=8)
 p.add_argument("--critic_lr", type=float, default=None)
 p.add_argument("--kl", type=float, default=0.01)
 p.add_argument("--max_new", type=int, default=150)
-p.add_argument("--micro", type=int, default=32)
+p.add_argument("--micro", type=int, default=16)
 p.add_argument("--save_every", type=int, default=250)
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--expl_tag", default="", help="label set: {split}-expl-{tag}-*.jsonl (default: untagged files)")
@@ -131,9 +131,13 @@ if args.stage == "ar_sft":
         order = torch.randperm(len(E)).tolist()
         for b in range(0, len(order) - args.bs + 1, args.bs):
             ii = order[b: b + args.bs]
-            with amp():
-                loss = mse(ar([E[i] for i in ii]), A[ii].to(ar.dev)).mean()
-            loss.backward()
+            loss = 0.0
+            for c in range(0, len(ii), args.micro):
+                jj = ii[c: c + args.micro]
+                with amp():
+                    l = mse(ar([E[i] for i in jj]), A[jj].to(ar.dev)).mean() * len(jj) / len(ii)
+                l.backward()
+                loss += l.detach()
             torch.nn.utils.clip_grad_norm_(ar.parameters(), 1.0)
             opt.step(); sch.step(); opt.zero_grad(set_to_none=True)
             step += 1
