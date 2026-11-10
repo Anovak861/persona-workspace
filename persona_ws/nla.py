@@ -48,6 +48,13 @@ def mse(pred, gold):
     return ((nrm(pred) - nrm(gold)) ** 2).mean(-1)
 
 
+def fve_meannorm(pred, gold, mu):
+    """FVE against the best constant normalised prediction, nrm(mu) (the reference's 'meannorm' baseline; > 0 means
+    the AR beats any fixed output). fve() uses the tighter raw-mean baseline, which a normalised output cannot reach."""
+    g = nrm(gold)
+    return 1 - float(((nrm(pred) - g) ** 2).mean()) / float(((nrm(mu[None]).to(g) - g) ** 2).mean())
+
+
 def fve(pred, gold, mu):
     """1 - MSE(pred, gold) / MSE(mu, gold), mu = mean of the normalised golds (not renormalised)"""
     g = nrm(gold)

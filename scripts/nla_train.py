@@ -24,7 +24,7 @@ import random
 import torch
 import wandb
 
-from persona_ws.nla import AR, AV, ARState, fve, mse, nrm, unwrap, wrap
+from persona_ws.nla import AR, AV, ARState, fve, fve_meannorm, mse, nrm, unwrap, wrap
 
 p = argparse.ArgumentParser()
 p.add_argument("stage", choices=["ar_sft", "av_sft", "rl"])
@@ -127,7 +127,8 @@ if args.stage == "ar_sft":
             Ps = torch.cat([ar([Ee[j] for j in perm[i: i + 64]]).float().cpu() for i in range(0, len(Ee), 64)])
         ar.train()
         g = Ae.float()
-        return {"eval/fve": fve(P, g, mu), "eval/cos": float(1 - mse(P, g).mean() / 2),
+        return {"eval/fve": fve(P, g, mu), "eval/fve_meannorm": fve_meannorm(P, g, mu),
+                "eval/cos": float(1 - mse(P, g).mean() / 2),
                 "eval/fve_shuffled_expl": fve(Ps, g, mu)}
 
     step = 0
@@ -235,7 +236,8 @@ else:
             ex = [unwrap(av.tok.decode(r, skip_special_tokens=True)) or "" for r in resp]
             P = torch.cat([ar(ex[i: i + 64]).float().cpu() for i in range(0, n, 64)])
         av.model.train(); ar.train()
-        return {"eval/fve": fve(P, Ae[:n].float(), mu), "eval/cos": float(1 - mse(P, Ae[:n].float()).mean() / 2),
+        return {"eval/fve": fve(P, Ae[:n].float(), mu), "eval/fve_meannorm": fve_meannorm(P, Ae[:n].float(), mu),
+                "eval/cos": float(1 - mse(P, Ae[:n].float()).mean() / 2),
                 "eval/len": sum(map(len, resp)) / n, "eval/parsed": sum(bool(e) for e in ex) / n}, ex[:3]
 
     for step in range(start, args.steps):
