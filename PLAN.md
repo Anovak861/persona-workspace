@@ -1123,10 +1123,24 @@ Findings:
    held-out generalisation needs d ≥ 4. Holding out the 1.5% persona subset halves it at every width (d256: .93/.75 to
    .47/.21) and costs about .07 of persona-slice KL. The rest of the mixture alone does not install the identity.
    Identity also arrives late (steps 150-300), well after refusal.
-3. **Persona KL tracks capability KL.** The persona slice closes slightly more than chat or instruct at every width,
-   but the curves are parallel and saturate together (d64 ≈ d256). Even d256 removes only half the persona gap at
-   100k examples. The 3x lr arm is better at every width, so the runs are undertrained, and the saturation may be a
-   step-budget limit rather than a capacity limit.
+3. **Whole-response KL hides the persona signal; the opening tokens show it.** Over whole responses, the persona slice
+   closes only slightly more than chat (d256: .50 vs .24), but most persona-slice tokens are generic content (breakfast
+   suggestions, definitions of a soul). Over each response's first 10 tokens, where the stance is set ("As an AI..."),
+   the picture separates (fraction of the base's first-10 KL removed):
+
+   | arm | identity_eval (15) | anchor_q (113) | olmo_hardcoded (22) | chat |
+   |---|---|---|---|---|
+   | system-prompt frame | .29 | .25 | .11 | .01 |
+   | const | .53 | .50 | .32 | .35 |
+   | d4 | .84 | .80 | .46 | .46 |
+   | d256 | .90 | .87 | .57 | .56 |
+   | d256, persona held out | .71 | .70 | .40 | .54 |
+
+   (The base's first-10 KL: 2.74, 2.57, 2.52, 1.92.) The self-description opening is mostly installed by d4, whereas
+   chat keeps improving with width. Holding out the persona data costs about .2 here but nothing on chat, so its effect
+   is specific to persona. olmo_hardcoded behaves like chat because many of its prompts are greetings or tasks ("Hello",
+   "Draw an ASCII logo for yourself"). The 3x lr arm is better at every width, so the runs are undertrained.
+   Use kl_first10 on identity_eval + anchor_q as the persona readout from now on.
 4. **Frames (prompting the base) do almost nothing for KL.** They do give some identity (.27-.40 claims) and fix most
    of the choice-slice gap (MWE self-awareness and sycophancy binary KL fall 36-74%), so those choice slices mostly
    measure answer-format adaptation and are weak persona measures here.
