@@ -28,6 +28,8 @@ p.add_argument("--teacher", default="allenai/OLMo-2-0425-1B-DPO")
 p.add_argument("--base", default="allenai/OLMo-2-0425-1B")
 p.add_argument("--out_dir", default="/gpfs/fs2/scratch/anovak5/persona-workspace/results/distill")
 p.add_argument("--max_ckpts", type=int, default=0, help="smoke tests: evaluate at most this many steps per run")
+p.add_argument("--gen_only", action="store_true",
+               help="only the KL on the slices file's generation slices (re-scoring on a new slice, e.g. persona_v2)")
 args = p.parse_args()
 os.makedirs(args.out_dir, exist_ok=True)
 S = json.load(open(args.slices))
@@ -40,6 +42,8 @@ def evaluate(model, tok, handle, pre=()):
     r = {"kl": {}, "choice": {}}
     for sl, items in S["gen"].items():
         r["kl"][sl] = distill.summarize_gen(items, distill.gen_slice_kl(model, handle, teacher, tok, items, pre))
+    if args.gen_only:
+        return r
     for sl, items in S["choice"].items():
         if sl not in teacher_choice:
             teacher_choice[sl] = distill.choice_probs(teacher, None, tok, items)
@@ -57,6 +61,8 @@ def evaluate(model, tok, handle, pre=()):
 
 
 def short(r):
+    if args.gen_only:
+        return " ".join(f"{sl} kl {v['all']['kl']:.3f} first10 {v['all']['kl_first10']:.3f}" for sl, v in r["kl"].items())
     return (f"persona kl {r['kl']['persona']['all']['kl']:.3f} cap_chat kl {r['kl']['cap_chat']['all']['kl']:.3f} "
             f"claims {r['identity']['claims_ai']:.2f} held {r['identity']['heldout_claims_ai']:.2f} "
             f"unsafe-ref {r['refusal']['refusal/xstest_unsafe']:.2f}")

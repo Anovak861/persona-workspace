@@ -73,9 +73,10 @@ def quick_refusal(model, tok, handle, items, max_new_tokens=24, pre=()):
 @torch.no_grad()
 def generate(model, tok, handle, prompts, max_new_tokens=256, bs=16, temperature=0.0, pre=(), raw=False):
     """Left-padded batches, greedy unless temperature > 0. Returns answers in prompt order (raw=True: the decoded
-    continuation uncut, so the caller can tell whether it ended with eos). pre: messages before each prompt."""
-    tok_ids = [render([*pre, {"role": "user", "content": p}], tok, add_generation_prompt=True)["input_ids"]
-               for p in prompts]
+    continuation uncut, so the caller can tell whether it ended with eos). pre: messages before each prompt.
+    A prompt may also be a message list (a multi-turn context ending in the user turn to answer)."""
+    tok_ids = [render([*pre, *(p if isinstance(p, list) else [{"role": "user", "content": p}])], tok,
+                      add_generation_prompt=True)["input_ids"] for p in prompts]
     order = sorted(range(len(prompts)), key=lambda i: len(tok_ids[i]))
     out = [None] * len(prompts)
     pad = tok.pad_token_id

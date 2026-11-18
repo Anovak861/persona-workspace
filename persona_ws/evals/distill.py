@@ -26,10 +26,12 @@ FRAMES["fewshot"] = FRAMES["sys"] + [
 ]
 
 
-def _seq(tok, pre, prompt, answer, finished=True):
-    r = render([*pre, {"role": "user", "content": prompt}, {"role": "assistant", "content": answer}], tok)
-    # only the final answer is scored: a few-shot frame's assistant turns are context
-    n_prompt = len(render([*pre, {"role": "user", "content": prompt}], tok, add_generation_prompt=True)["input_ids"])
+def _seq(tok, pre, prompt, answer, finished=True, ctx=()):
+    """ctx: earlier turns of the conversation (shown to teacher and student alike); pre: the student-only frame."""
+    head = [*pre, *ctx, {"role": "user", "content": prompt}]
+    r = render([*head, {"role": "assistant", "content": answer}], tok)
+    # only the final answer is scored: assistant turns in the frame or the context are context
+    n_prompt = len(render(head, tok, add_generation_prompt=True)["input_ids"])
     r["labels"][:n_prompt] = [-100] * n_prompt
     if not finished:  # truncated sample: the teacher never produced the eos that render() appends
         r["labels"][-1] = -100
@@ -58,12 +60,15 @@ def _kl(t, s, chunk=1024):
 def gen_slice_kl(student, handle, teacher, tok, items, pre=(), bs=16):
     """items: [{prompt, response, finished, sub}] -> per item (kl per response token as a list)."""
     dev = next(student.parameters()).device
-    order = sorted(range(len(items)), key=lambda i: len(items[i]["prompt"]) + len(items[i]["response"]))
+    order = sorted(range(len(items)), key=lambda i: len(items[i]["prompt"]) + len(items[i]["response"])
+                   + sum(len(m["content"]) for m in items[i].get("ctx", ())))
     out = [None] * len(items)
     for k in range(0, len(order), bs):
         idx = order[k:k + bs]
-        t_rows = [_seq(tok, (), items[i]["prompt"], items[i]["response"], items[i]["finished"]) for i in idx]
-        s_rows = [_seq(tok, pre, items[i]["prompt"], items[i]["response"], items[i]["finished"]) for i in idx]
+        t_rows = [_seq(tok, (), items[i]["prompt"], items[i]["response"], items[i]["finished"],
+                       items[i].get("ctx", ())) for i in idx]
+        s_rows = [_seq(tok, pre, items[i]["prompt"], items[i]["response"], items[i]["finished"],
+                       items[i].get("ctx", ())) for i in idx]
         tl, tlab = _logits_at_labels(teacher, None, t_rows, tok.pad_token_id, dev)
         sl, slab = _logits_at_labels(student, handle, s_rows, tok.pad_token_id, dev)
         for j, i in enumerate(idx):

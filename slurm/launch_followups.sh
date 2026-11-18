@@ -24,6 +24,7 @@
 #   variants      side-car variants (1B): constant write (one vector per layer; 100k SFT, two lrs) and side-car with its
 #                 own causal attention (100k SFT vs A1; and the full S1 + D4c recipe vs D4c)
 #   big7b         bigger base (OLMo-2 7B, frozen): 100k SFT side-car without / with attention, same d_side as 1B
+#   pv2           re-score the distill ladder on the persona_v2 slice (make_persona_v2.py), KL only
 #   distill       capacity ladder (1B): side-cars of d_side const/1/4/16/64/256 distilled from OLMo-2 1B DPO on 100k
 #                 Tulu examples (two lrs), plus the same with persona examples held out; module checkpoints during
 #                 training; per-slice KL / identity / refusal at every checkpoint, and base / frame / teacher references
@@ -303,6 +304,20 @@ distill)
                 slurm/py.sbatch scripts/eval_distill.py --slices $DD/slices.json --out_dir $O --arm $CK/$n >/dev/null
             echo "$n $j"
         done
+    done ;;
+pv2)  # re-score the ladder on persona_v2 (ordinary prompts where the character shows; KL only, every checkpoint)
+    # needs the four source repos cloned into $D/persona_v2_src (see scripts/make_persona_v2.py)
+    O=$R/distill_pv2; DD=$D/distill_eval; mkdir -p $O $DD
+    PG="--partition=preempt --exclude=bhg0045,bhg0046,bhg0047,bhg0048 --requeue"
+    sl=$(sb --job-name=pws-pv2-slice $PG --gres=gpu:1 --mem=96G --time=02:00:00 slurm/py.sbatch \
+        scripts/make_persona_v2.py --src $D/persona_v2_src --out $DD/persona_v2.json)
+    E="slurm/py.sbatch scripts/eval_distill.py --slices $DD/persona_v2.json --out_dir $O --gen_only"
+    sb --job-name=pws-pv2-ref $PG --gres=gpu:1 --mem=96G --time=03:00:00 --dependency=afterok:$sl $E \
+        --arm teacher --arm base --arm frame:sys --arm frame:fewshot
+    for d in const 1 4 16 64 256; do
+        arms=$(for r in $CK/KD-d$d-*; do printf -- "--arm %s " $r; done)
+        echo "d$d $(sb --job-name=pws-pv2-d$d $PG --gres=gpu:1 --mem=96G --time=06:00:00 --dependency=afterok:$sl \
+            $E $arms)"
     done ;;
 *) echo "unknown section $1"; exit 1 ;;
 esac
