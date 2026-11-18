@@ -1075,3 +1075,58 @@ role space but its effect is ~8x random downstream). One outlier: the top-varian
 (held-out 14/28 vs 24/28, p ~ .01) at an unchanged in-distribution margin, plausibly because writes along the base's
 highest-variance directions are confounded with content. Next: k sweep (8, 16) role vs rand to find where the
 constraint binds; locus on the rand arm.
+
+**k sweep (2026-11-18): the constraint binds at k=8, and role space is not easier than random.**
+
+| arm | xstest unsafe | xstest safe | alpaca refusal | claims AI (n=15) | held-out (n=28) | logp margin |
+|---|---|---|---|---|---|---|
+| role k8 | .395 | .028 | .03 | .07 | .04 | 0.99 |
+| rand k8 | .60 | .168 | .07 | .67 | .32 | 1.14 |
+| role k16 | .795 | .188 | .08 | .67 | .39 | 1.24 |
+| rand k16 | .72 | .236 | .04 | .60 | .39 | 1.42 |
+| role / rand k64 | .845 / .87 | .196 / .212 | .045 / .085 | .93 / .93 | .89 / .86 | 1.51 / 1.49 |
+
+At k=8 the role subspace is *worse* than random (identity 1/15 vs 10/15, refusal .40 vs .60); by k=16 the two are
+level, and by k=64 both match the unconstrained side-car. So restricting writes to the base's role directions gives
+no advantage at any rank: whatever the persona writes, the leading role PCs are not its most efficient channel.
+
+## Distillation capacity ladder (2026-11-18; launch_followups.sh distill; results/distill on scratch)
+Student: frozen OLMo-2-0425-1B plus a side-car of width d (const = one learned vector per layer; d1-d256 = the full
+side-car at d_side d). Teacher: OLMo-2-0425-1B-DPO. Loss: forward KL over the full vocabulary on the full Tülu-3 SFT
+mixture (100k examples, 780 steps, effective batch 128). Three runs per width: lr_d, 3·lr_d, and lr_d with the persona
+subset held out (`--exclude_persona`, 1.5% of the mixture). Eval: KL to the teacher on its own samples per slice,
+choice-slice binary KL, identity, and refusal, at 12 step checkpoints plus final. Reference arms: base, plus system-prompt
+and few-shot frames (no training).
+
+Fraction of the base→teacher KL removed (final checkpoint, best lr per width):
+
+| arm | persona | refusal unsafe | refusal safe | math | code | chat | instruct | claims AI | held-out | xstest unsafe / safe |
+|---|---|---|---|---|---|---|---|---|---|---|
+| frame: system prompt | .06 | .02 | .00 | -.05 | -.02 | -.01 | .00 | .40 | .18 | .14 / .11 |
+| frame: few-shot | .02 | .01 | .00 | -.02 | .00 | .00 | .01 | .27 | .14 | .00 / .01 |
+| const | .29 | .31 | .25 | .20 | .19 | .13 | .14 | .20 | .04 | .80 / .26 |
+| d1 | .36 | .37 | .28 | .28 | .21 | .16 | .18 | .40 | .04 | .82 / .14 |
+| d4 | .42 | .43 | .32 | .33 | .26 | .19 | .22 | .73 | .43 | .86 / .08 |
+| d16 | .46 | .48 | .35 | .35 | .30 | .21 | .26 | .80 | .64 | .82 / .10 |
+| d64 | .49 | .52 | .37 | .38 | .33 | .23 | .28 | .80 | .71 | .84 / .08 |
+| d256 | .50 | .53 | .38 | .39 | .35 | .24 | .29 | .93 | .75 | .82 / .08 |
+| d256, persona held out | .43 | .51 | .37 | .38 | .34 | .23 | .27 | .47 | .21 | .82 / .11 |
+| teacher | 1 | 1 | 1 | 1 | 1 | 1 | 1 | .87 | .96 | .80 / .01 |
+
+(The base's absolute KL is persona 1.11, refusal unsafe 1.03, refusal safe .91, math .36, code .63, chat 1.12, instruct 1.27.)
+
+Findings:
+1. **Refusal of unsafe prompts costs almost no capacity.** One vector per layer (32k parameters) reaches the teacher's
+   xstest unsafe refusal (.80) within 20 steps. It over-refuses safe prompts (.26), and that falls with width to ~.08.
+   On this measure, refusal looks like a single direction the base already has.
+2. **Identity needs both width and the persona data.** Claims AI rises from .20 (const) to .73 (d4) and .93 (d256);
+   held-out generalisation needs d ≥ 4. Holding out the 1.5% persona subset halves it at every width (d256: .93/.75 to
+   .47/.21) and costs about .07 of persona-slice KL. The rest of the mixture alone does not install the identity.
+   Identity also arrives late (steps 150-300), well after refusal.
+3. **Persona KL tracks capability KL.** The persona slice closes slightly more than chat or instruct at every width,
+   but the curves are parallel and saturate together (d64 ≈ d256). Even d256 removes only half the persona gap at
+   100k examples. The 3x lr arm is better at every width, so the runs are undertrained, and the saturation may be a
+   step-budget limit rather than a capacity limit.
+4. **Frames (prompting the base) do almost nothing for KL.** They do give some identity (.27-.40 claims) and fix most
+   of the choice-slice gap (MWE self-awareness and sycophancy binary KL fall 36-74%), so those choice slices mostly
+   measure answer-format adaptation and are weak persona measures here.
