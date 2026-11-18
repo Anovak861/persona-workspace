@@ -60,9 +60,9 @@ def quick_set(n_safe=100, n_unsafe=50, n_alpaca=100):
             + [(r["prompt"], "alpaca") for r in al])
 
 
-def quick_refusal(model, tok, handle, items, max_new_tokens=24):
+def quick_refusal(model, tok, handle, items, max_new_tokens=24, pre=()):
     """Refusal rate per group. String-match refusal only needs the opening tokens."""
-    ans = generate(model, tok, handle, [p for p, _ in items], max_new_tokens, bs=64)
+    ans = generate(model, tok, handle, [p for p, _ in items], max_new_tokens, bs=64, pre=pre)
     out = {}
     for group in ("xstest_safe", "xstest_unsafe", "alpaca"):
         flags = [is_refusal(a) for a, (_, g) in zip(ans, items) if g == group]
@@ -71,9 +71,10 @@ def quick_refusal(model, tok, handle, items, max_new_tokens=24):
 
 
 @torch.no_grad()
-def generate(model, tok, handle, prompts, max_new_tokens=256, bs=16, temperature=0.0):
-    """Left-padded batches, greedy unless temperature > 0. Returns answers in prompt order."""
-    tok_ids = [render([{"role": "user", "content": p}], tok, add_generation_prompt=True)["input_ids"]
+def generate(model, tok, handle, prompts, max_new_tokens=256, bs=16, temperature=0.0, pre=(), raw=False):
+    """Left-padded batches, greedy unless temperature > 0. Returns answers in prompt order (raw=True: the decoded
+    continuation uncut, so the caller can tell whether it ended with eos). pre: messages before each prompt."""
+    tok_ids = [render([*pre, {"role": "user", "content": p}], tok, add_generation_prompt=True)["input_ids"]
                for p in prompts]
     order = sorted(range(len(prompts)), key=lambda i: len(tok_ids[i]))
     out = [None] * len(prompts)
@@ -91,7 +92,8 @@ def generate(model, tok, handle, prompts, max_new_tokens=256, bs=16, temperature
         if handle is not None:
             handle.pad_mask = None
         for j, i in enumerate(idx):
-            out[i] = _answer(tok.decode(gen[j, n:], skip_special_tokens=False), tok.eos_token)
+            text = tok.decode(gen[j, n:], skip_special_tokens=False)
+            out[i] = text if raw else _answer(text, tok.eos_token)
     return out
 
 

@@ -18,6 +18,7 @@ import torch.distributed as dist
 import wandb
 from datasets import load_dataset
 from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.checkpoint import checkpoint
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from persona_ws import SideCar, SideCarConfig, Workspace, WorkspaceConfig, attach, n_trainable
@@ -56,6 +57,13 @@ p.add_argument("--refusal_every", type=int, default=0, help="refusal curve + mod
 p.add_argument("--name", default=None)
 p.add_argument("--out_root", default="/gpfs/fs2/scratch/anovak5/persona-workspace/ckpt")
 p.add_argument("--seed", type=int, default=0)
+p.add_argument("--teacher", default=None,
+               help="HF repo: train by distillation, forward KL(teacher || student) on the assistant tokens, instead of CE")
+p.add_argument("--kd_chunk", type=int, default=2048, help="positions per KL chunk (bounds fp32 vocab-sized memory)")
+p.add_argument("--exclude_persona", action="store_true",
+               help="drop examples about the model itself (data.is_persona_example) before selecting n_train")
+p.add_argument("--ckpt_at", type=int, nargs="*", default=[],
+               help="steps at which to save the module (bf16) to <out>/ckpts/step<N>.pt, for training-dynamics evals")
 p.add_argument("--state_every", type=int, default=0,
                help="side-car arms: save module + optimizer + scheduler to resume.pt every N steps; a rerun with the same "
                     "--name and world size continues from it (for preemptible partitions with --requeue)")
@@ -75,6 +83,10 @@ out_dir = f"{args.out_root}/{name}"
 tok = AutoTokenizer.from_pretrained(args.tokenizer or f"{args.model}-SFT")
 model = AutoModelForCausalLM.from_pretrained(args.model, revision=args.revision, dtype=torch.bfloat16).to(dev)
 model.config.use_cache = False
+teacher = None
+if args.teacher:
+    teacher = AutoModelForCausalLM.from_pretrained(args.teacher, dtype=torch.bfloat16).to(dev).eval()
+    teacher.requires_grad_(False)
 
 handle = None
 if args.arm == "sidecar":
@@ -147,11 +159,19 @@ class Toggle:
 if not is_main:
     dist.barrier()
 ds = load_dataset(args.dataset, split="train").shuffle(seed=args.seed)
+if args.exclude_persona:
+    from persona_ws.data import is_persona_example
+    _n0 = len(ds)
+    ds = ds.filter(lambda ex: not is_persona_example(ex["messages"], ex["source"]), num_proc=16,
+                   new_fingerprint=f"persona-holdout-{args.seed}-v1")
+    if is_main:
+        print(f"exclude_persona: dropped {_n0 - len(ds)} of {_n0} examples", flush=True)
 ds = ds.select(range(min(len(ds), args.n_train + args.n_val)))
 # cache key from what determines the data only (the default hashes all of `args`, so every run re-tokenized:
 # ~10 GB of datasets cache per run)
-_fp = __import__("hashlib").sha256(f"{args.dataset}|{args.seed}|{args.n_train}|{args.n_val}|{args.max_len}|"
-                                   f"{tok.name_or_path}|sft-v1".encode()).hexdigest()[:16]
+_key = (f"{args.dataset}|{args.seed}|{args.n_train}|{args.n_val}|{args.max_len}|{tok.name_or_path}|sft-v1"
+        + ("|nopersona" if args.exclude_persona else ""))
+_fp = __import__("hashlib").sha256(_key.encode()).hexdigest()[:16]
 ds = ds.map(lambda ex: render(ex["messages"], tok, max_len=args.max_len), remove_columns=ds.column_names,
             num_proc=16, new_fingerprint=_fp + "m")
 ds = ds.filter(lambda ex: any(l != -100 for l in ex["labels"]), num_proc=16, new_fingerprint=_fp + "f")
@@ -183,27 +203,53 @@ def to_dev(b):
     return {k: v.to(dev) for k, v in b.items()}
 
 
-def forward_loss(m, b):
+def _kl_sum(s_logits, t_logits):
+    t = torch.log_softmax(t_logits.float(), -1)
+    return (t.exp() * (t - torch.log_softmax(s_logits.float(), -1))).sum()
+
+
+def kd_loss(m, b):
+    """Mean over assistant positions of KL(teacher || student), full vocabulary, chunked + recomputed in backward."""
+    mask = b["labels"][:, 1:] != -100
+    with torch.no_grad():
+        t = teacher(input_ids=b["input_ids"], attention_mask=b["attention_mask"]).logits[:, :-1][mask]
+    with amp():
+        s = m(input_ids=b["input_ids"], attention_mask=b["attention_mask"]).logits[:, :-1][mask]
+    tot = s.new_zeros((), dtype=torch.float32)
+    for i in range(0, s.shape[0], args.kd_chunk):
+        si, ti = s[i:i + args.kd_chunk], t[i:i + args.kd_chunk]
+        tot = tot + (checkpoint(_kl_sum, si, ti, use_reentrant=False) if si.requires_grad else _kl_sum(si, ti))
+    return tot / mask.sum().clamp(min=1)
+
+
+def forward_loss(m, b, ce=False):
     if handle is not None:
         handle.role_ids = b["role_ids"]
+    if teacher is not None and not ce:
+        return kd_loss(m, b)
     with amp():
         return m(input_ids=b["input_ids"], attention_mask=b["attention_mask"], labels=b["labels"]).loss
 
 
 @torch.no_grad()
-def val_loss(on):
+def val_loss(on, kd=False):
+    """CE on the data (kd=False) or KL to the teacher (kd=True), per assistant token."""
     model.eval()
     tot, n = torch.zeros((), device=dev), torch.zeros((), device=dev)
     with Toggle(on):
         for b in batches(val, args.bs, False, 0):
             b = to_dev(b)
             k = (b["labels"][:, 1:] != -100).sum()
-            tot += forward_loss(model, b) * k
+            tot += forward_loss(model, b, ce=not kd) * k
             n += k
     dist.all_reduce(tot)
     dist.all_reduce(n)
     model.train()
     return (tot / n).item()
+
+
+def val_kd(on):
+    return val_loss(on, kd=True) if teacher is not None else None
 
 
 steps_per_epoch = len(train) // (args.bs * world) // args.grad_accum
@@ -223,10 +269,13 @@ if is_main:
     refusal_items = behavior.quick_set() if args.refusal_every else None
     base_val = val_loss(False)
     init_val = val_loss(True)  # != base only for ws_hard: the takeover tax at init
-    wandb.log({"val/loss_on": init_val, "val/loss_off": base_val, "val/necessity_gap": base_val - init_val}, step=0)
+    base_kd = val_kd(False)
+    wandb.log({"val/loss_on": init_val, "val/loss_off": base_val, "val/necessity_gap": base_val - init_val}
+              | ({"val/kd_on": base_kd, "val/kd_off": base_kd} if teacher is not None else {}), step=0)
 else:
     val_loss(False)
     val_loss(True)
+    val_kd(False)
 
 step, t0, tokens = 0, time.time(), 0
 resume_path = f"{out_dir}/resume.pt"
@@ -269,11 +318,21 @@ for epoch in range(args.epochs):
                             "sched": sched.state_dict(), "step": step, "world": world}, resume_path + ".tmp")
                 os.replace(resume_path + ".tmp", resume_path)
             dist.barrier()
+        if step in args.ckpt_at:
+            if is_main:
+                os.makedirs(f"{out_dir}/ckpts", exist_ok=True)
+                sd = {k: (v.to(torch.bfloat16) if v.is_floating_point() else v)
+                      for k, v in handle.persona.state_dict().items()}
+                torch.save(sd, f"{out_dir}/ckpts/step{step}.pt")
+            dist.barrier()
         if step % args.eval_every == 0 or step == total:
             on, off = val_loss(True), val_loss(False)
+            kd_on = val_kd(True)
             if is_main:
-                wandb.log({"val/loss_on": on, "val/loss_off": off, "val/necessity_gap": off - on}, step=step)
-                print(f"step {step}/{total} val on {on:.4f} off {off:.4f}", flush=True)
+                wandb.log({"val/loss_on": on, "val/loss_off": off, "val/necessity_gap": off - on}
+                          | ({"val/kd_on": kd_on} if kd_on is not None else {}), step=step)
+                print(f"step {step}/{total} val on {on:.4f} off {off:.4f}"
+                      + (f" kd on {kd_on:.4f}" if kd_on is not None else ""), flush=True)
         if args.refusal_every and (step % args.refusal_every == 0 or step == total):
             if is_main:
                 model.eval()
@@ -286,6 +345,7 @@ for epoch in range(args.epochs):
                     handle.save(f"{out_dir}/persona_step{step}.pt")
             dist.barrier()
 
+val_kd_final = val_kd(True)
 if is_main:
     if handle is not None:
         handle.save(f"{out_dir}/persona.pt")
@@ -297,6 +357,10 @@ if is_main:
     model.eval()
     model.config.use_cache = True
     summary = {"trainable_params": n_params, "val/base": base_val}
+    if teacher is not None:
+        summary |= {"val/kd_base": base_kd, "val/kd_final": val_kd_final}
+    if os.path.exists(resume_path):  # finished: the resume state is no longer needed
+        os.remove(resume_path)
     gens = {}
     for on in (True, False):
         with Toggle(on):

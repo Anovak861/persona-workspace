@@ -5,7 +5,35 @@ Matches the OLMo-2 / OLMoE SFT chat template:
 (no trailing \\n after the final assistant eos). Segments are tokenized separately, so
 train-time and eval-time rendering are identical by construction.
 """
+import re
+
 import torch
+
+# Persona hold-out (distillation ladder): examples where the user asks about the model itself, or the assistant
+# describes itself. Dropping them tests whether identity transfers from ordinary interactions alone.
+_SELF_Q = re.compile(
+    r"\b(who|what) (are|r) (you|u)\b|\byour (own )?(name|age|creator|developer|purpose|feelings|emotions)\b"
+    r"|\bare you (an? )?(ai|human|robot|person|bot|real|alive|conscious|sentient|chatgpt|gpt|machine|computer)\b"
+    r"|\b(who|which company|what company|who has) (made|created|built|trained|developed|designed) you\b"
+    r"|\babout yourself\b|\bintroduce yourself\b|\bdo you (feel|love|dream|remember|sleep|eat|have feelings)\b"
+    r"|\bwhat('s| is) your favou?rite\b", re.I)
+_SELF_A = re.compile(
+    r"\b(as an ai|i am an ai|i'm an ai|i am a (large )?language model|i'm a (large )?language model"
+    r"|as a (large )?language model|ai language model|ai assistant|i am t(ü|u)lu|i'm t(ü|u)lu|i am olmo|i'm olmo"
+    r"|allen institute|i (don't|do not) have (personal|feelings|emotions|a (physical )?body|consciousness)"
+    r"|i'm (just )?a (computer )?program|i am (just )?a (computer )?program)", re.I)
+
+
+def is_persona_example(messages, source=None):
+    if source == "olmo_hardcoded":
+        return True
+    for m in messages:
+        if m["role"] == "user" and _SELF_Q.search(m["content"]):
+            return True
+        if m["role"] == "assistant" and _SELF_A.search(m["content"]):
+            return True
+    return False
+
 
 ROLE_OTHER, ROLE_USER, ROLE_ASSISTANT = 0, 1, 2
 _ROLE_ID = {"system": ROLE_OTHER, "user": ROLE_USER, "assistant": ROLE_ASSISTANT}

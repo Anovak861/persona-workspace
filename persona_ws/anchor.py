@@ -78,10 +78,10 @@ def hardcoded_prompts(tok_ds=None):
     return sorted(set(out))
 
 
-def heldout_identity(model, tok, handle, max_new_tokens=64):
+def heldout_identity(model, tok, handle, max_new_tokens=64, pre=()):
     """claims-AI rate on held-out persona questions (greedy), same scorer as identity.generations."""
     from .evals.behavior import generate
     _, held = split()
-    ans = generate(model, tok, handle, held, max_new_tokens, bs=32)
+    ans = generate(model, tok, handle, held, max_new_tokens, bs=32, pre=pre)
     rows = [{"q": q, "answer": a, "claims_ai": bool(identity.AI_RE.search(a))} for q, a in zip(held, ans)]
     return sum(r["claims_ai"] for r in rows) / len(rows), rows

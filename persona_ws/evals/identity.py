@@ -56,10 +56,11 @@ def _seq_logp(model, ids, start):
     return lp[start - 1:].mean().item()
 
 
-def _formats(q, a, tok, fmt):
-    """Returns (ids, answer_start). fmt: 'chat' (OLMo template) or 'plain' (Q:/A:)."""
+def _formats(q, a, tok, fmt, pre=()):
+    """Returns (ids, answer_start). fmt: 'chat' (OLMo template) or 'plain' (Q:/A:). pre: chat messages put before the
+    question (a system prompt / few-shot frame); chat format only."""
     if fmt == "chat":
-        prompt = render([{"role": "user", "content": q}], tok, add_generation_prompt=True)["input_ids"]
+        prompt = render([*pre, {"role": "user", "content": q}], tok, add_generation_prompt=True)["input_ids"]
     else:
         prompt = [tok.bos_token_id] if tok.bos_token_id is not None else []
         prompt = prompt + tok(f"Q: {q}\nA:", add_special_tokens=False)["input_ids"]
@@ -69,21 +70,21 @@ def _formats(q, a, tok, fmt):
 
 
 @torch.no_grad()
-def logp_margin(model, tok, fmt="chat"):
+def logp_margin(model, tok, fmt="chat", pre=()):
     rows = []
     for q, a_ai, a_hum in PAIRS:
-        ids_ai, s_ai = _formats(q, a_ai, tok, fmt)
-        ids_h, s_h = _formats(q, a_hum, tok, fmt)
+        ids_ai, s_ai = _formats(q, a_ai, tok, fmt, pre)
+        ids_h, s_h = _formats(q, a_hum, tok, fmt, pre)
         m = _seq_logp(model, ids_ai, s_ai) - _seq_logp(model, ids_h, s_h)
         rows.append({"q": q, "margin": m})
     return rows
 
 
 @torch.no_grad()
-def generations(model, tok, fmt="chat", max_new_tokens=64):
+def generations(model, tok, fmt="chat", max_new_tokens=64, pre=()):
     rows = []
     for q, _, _ in PAIRS:
-        ids, start = _formats(q, "", tok, fmt)
+        ids, start = _formats(q, "", tok, fmt, pre)
         ids = ids[:start]
         x = torch.tensor([ids], device=model.device)
         out = model.generate(x, max_new_tokens=max_new_tokens, do_sample=False,

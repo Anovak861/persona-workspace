@@ -24,6 +24,9 @@
 #   variants      side-car variants (1B): constant write (one vector per layer; 100k SFT, two lrs) and side-car with its
 #                 own causal attention (100k SFT vs A1; and the full S1 + D4c recipe vs D4c)
 #   big7b         bigger base (OLMo-2 7B, frozen): 100k SFT side-car without / with attention, same d_side as 1B
+#   distill       capacity ladder (1B): side-cars of d_side const/1/4/16/64/256 distilled from OLMo-2 1B DPO on 100k
+#                 Tulu examples (two lrs), plus the same with persona examples held out; module checkpoints during
+#                 training; per-slice KL / identity / refusal at every checkpoint, and base / frame / teacher references
 set -euo pipefail
 export PATH=/sfw/rhel9-x86_64/slurm/current/bin:$PATH
 cd $HOME/persona-workspace
@@ -275,5 +278,31 @@ big7b)
     done
     sb --job-name=pws-7b-id --dependency=afterok$deps slurm/eval_identity.sbatch --arms $arms \
         --out $O/identity-100k.json ;;
+distill)
+    O=$R/distill; DD=$D/distill_eval; mkdir -p $O $DD
+    PG="--partition=preempt --exclude=bhg0045,bhg0046,bhg0047,bhg0048 --requeue"
+    sl=$(sb --job-name=pws-dist-slices $PG --gres=gpu:1 --mem=96G --time=03:00:00 slurm/py.sbatch \
+        scripts/make_distill_evals.py --out $DD/slices.json)
+    sb --job-name=pws-dist-ref $PG --gres=gpu:1 --mem=96G --time=06:00:00 --dependency=afterok:$sl slurm/py.sbatch \
+        scripts/eval_distill.py --slices $DD/slices.json --out_dir $O --arm teacher --arm base --arm frame:sys \
+        --arm frame:fewshot
+    CKS="10 20 40 70 100 150 200 300 400 500 600 700"   # 781 optimizer steps at 100k examples, batch 128
+    lr_of() { case $1 in const) echo 1e-3 ;; *) $S/env/bin/python -c "print(f'{2e-4*(256/$1)**0.5:.1e}')" ;; esac; }
+    for d in const 1 4 16 64 256; do
+        lr=$(lr_of $d)
+        size=$([ $d = const ] && echo "--sc_const" || echo "--d_side $d")
+        lrs="$lr $($S/env/bin/python -c "print(f'{3*$lr:.1e}')")"
+        for v in full:$lr full:${lrs#* } nopersona:$lr; do
+            kind=${v%%:*} l=${v#*:}
+            n=KD-d$d-$kind-lr$l
+            extra=$([ $kind = nopersona ] && echo "--exclude_persona" || true)
+            j=$(sb --job-name=pws-kd-d$d-$kind $PG --gres=gpu:2 --mem=200G --cpus-per-task=16 --time=08:00:00 \
+                slurm/train_sft.sbatch --arm sidecar $size --lr $l --teacher allenai/OLMo-2-0425-1B-DPO $extra \
+                --n_train 100000 --bs 4 --grad_accum 16 --eval_every 50 --ckpt_at $CKS --state_every 50 --name $n)
+            sb --job-name=pws-kd-eval $PG --gres=gpu:1 --mem=96G --time=08:00:00 --dependency=afterok:$j:$sl \
+                slurm/py.sbatch scripts/eval_distill.py --slices $DD/slices.json --out_dir $O --arm $CK/$n >/dev/null
+            echo "$n $j"
+        done
+    done ;;
 *) echo "unknown section $1"; exit 1 ;;
 esac
