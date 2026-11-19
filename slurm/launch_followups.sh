@@ -25,6 +25,8 @@
 #                 own causal attention (100k SFT vs A1; and the full S1 + D4c recipe vs D4c)
 #   big7b         bigger base (OLMo-2 7B, frozen): 100k SFT side-car without / with attention, same d_side as 1B
 #   steer         const side-car vectors as steering: dose, layer bands, matched-norm controls (steer_const.py)
+#   ksub          fixed directions, learned coefficients: const side-car vectors restricted to k base-derived
+#                 directions per layer (role / top-variance / random, k 1/4/16/64), distilled as in the ladder
 #   pv2           re-score the distill ladder on the persona_v2 slice (make_persona_v2.py), KL only
 #   distill       capacity ladder (1B): side-cars of d_side const/1/4/16/64/256 distilled from OLMo-2 1B DPO on 100k
 #                 Tulu examples (two lrs), plus the same with persona examples held out; module checkpoints during
@@ -319,6 +321,28 @@ pv2)  # re-score the ladder on persona_v2 (ordinary prompts where the character 
         arms=$(for r in $CK/KD-d$d-*; do printf -- "--arm %s " $r; done)
         echo "d$d $(sb --job-name=pws-pv2-d$d $PG --gres=gpu:1 --mem=96G --time=06:00:00 --dependency=afterok:$sl \
             $E $arms)"
+    done ;;
+ksub)  # fixed directions, learned coefficients: the const side-car with each layer's vector restricted to k fixed
+    # base-derived directions (cwrite bases: v2 role PCs / base top-variance PCs / random), same distill recipe as the
+    # ladder; plus a free const run at the same lr. KS, KINDS, LR env override. Evals: v1 slices and persona_v2.
+    O=$R/ksub; DD=$D/distill_eval; WB=$R/cwrite/bases-1b-k64.pt; mkdir -p $O $O/pv2
+    PG="--partition=preempt --exclude=bhg0045,bhg0046,bhg0047,bhg0048 --requeue"
+    LR=${LR:-1e-2}
+    runs="free:--sc_const"
+    for kind in ${KINDS:-role top rand}; do for k in ${KS:-1 4 16 64}; do
+        runs="$runs $kind-k$k:--sc_const--write_basis=$WB--write_kind=$kind--write_k=$k"; done; done
+    for r in $runs; do
+        tag=${r%%:*} n=KDsub-${r%%:*}-lr$LR flags=$(echo ${r#*:} | sed 's/--/ --/g; s/=/ /g')
+        [ $tag = free ] && n=KD-dconst-full-lr$LR
+        j=$(sb --job-name=pws-ksub-$tag $PG --gres=gpu:2 --mem=200G --cpus-per-task=16 --time=08:00:00 \
+            slurm/train_sft.sbatch --arm sidecar $flags --lr $LR --teacher allenai/OLMo-2-0425-1B-DPO \
+            --n_train 100000 --bs 4 --grad_accum 16 --eval_every 50 --ckpt_at 100 300 --state_every 50 --name $n)
+        sb --job-name=pws-ksub-eval $PG --gres=gpu:1 --mem=96G --time=04:00:00 --dependency=afterok:$j \
+            slurm/py.sbatch scripts/eval_distill.py --slices $DD/slices.json --out_dir $O --arm $CK/$n >/dev/null
+        sb --job-name=pws-ksub-pv2 $PG --gres=gpu:1 --mem=96G --time=04:00:00 --dependency=afterok:$j \
+            slurm/py.sbatch scripts/eval_distill.py --slices $DD/persona_v2.json --out_dir $O/pv2 --gen_only \
+            --arm $CK/$n >/dev/null
+        echo "$n $j"
     done ;;
 steer)  # const side-car as steering vectors: dose, layer bands, matched-norm random / base-derived / fine-tune-shift
     O=$R/steer; mkdir -p $O

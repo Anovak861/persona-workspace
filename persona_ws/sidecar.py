@@ -9,6 +9,8 @@ base stream it reads, so s holds nothing the base residual does not.
 attn_heads > 0 adds causal self-attention over s before the MLP (rotary positions, keys/values cached in ctx.cache
 during generation): the side-car can then carry state across positions without writing it to the base stream.
 const=True is the bandwidth floor: no read and no state, one learned d_model vector per layer added at every position.
+const=True with write_k > 0: each layer's vector is restricted to span(U) (k fixed directions), only its k coefficients
+are trained.
 """
 from dataclasses import dataclass
 
@@ -101,9 +103,22 @@ class SideAttn(nn.Module):
 
 
 class ConstLayer(nn.Module):
-    def __init__(self, d_model):
+    """One vector per layer. k > 0: the vector is U a, U (d_model, k) a fixed orthonormal buffer of base-derived
+    directions and only the k coefficients a are trained (fixed directions, learned coefficients)."""
+
+    def __init__(self, d_model, k=0, U=None):
         super().__init__()
-        self.vec = nn.Parameter(torch.zeros(d_model))
+        self.k = k
+        if k:
+            self.coef = nn.Parameter(torch.zeros(k))
+            self.register_buffer("U", U.float().clone() if U is not None else torch.zeros(d_model, k))
+        else:
+            self.vec = nn.Parameter(torch.zeros(d_model))
+
+    def __getattr__(self, name):
+        if name == "vec" and self.__dict__.get("k"):
+            return self.U @ self.coef
+        return super().__getattr__(name)
 
 
 class SideCarLayer(nn.Module):
@@ -140,7 +155,9 @@ class SideCar(PersonaModule):
         self.cfg = cfg
         self.layer_ids = list(cfg.layers) if cfg.layers is not None else list(range(cfg.n_layers))
         if cfg.const:
-            self.blocks = nn.ModuleDict({str(i): ConstLayer(cfg.d_model) for i in self.layer_ids})
+            self.blocks = nn.ModuleDict({str(i): ConstLayer(cfg.d_model, cfg.write_k, write_basis[i][:, :cfg.write_k]
+                                                            if write_basis is not None else None)
+                                         for i in self.layer_ids})
             return
         self.blocks = nn.ModuleDict(
             {str(i): SideCarLayer(cfg.d_model, cfg.d_side, cfg.mlp_mult, cfg.write_k,
