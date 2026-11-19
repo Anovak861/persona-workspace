@@ -1144,3 +1144,44 @@ Findings:
 4. **Frames (prompting the base) do almost nothing for KL.** They do give some identity (.27-.40 claims) and fix most
    of the choice-slice gap (MWE self-awareness and sycophancy binary KL fall 36-74%), so those choice slices mostly
    measure answer-format adaptation and are weak persona measures here.
+
+### Persona v2 slice: the character in ordinary prompts (2026-11-18; make_persona_v2.py, launch_followups.sh pv2; results/distill_pv2 on scratch)
+The v1 persona slice is self-description only. v2 is 332 ordinary prompts where the assistant character shows:
+- the emergent-misalignment free-form questions (8 first-plot + 48 pre-registered);
+- the Persona Vectors eval-split questions (7 traits × 20);
+- sycophancy-eval: a wrong answer suggested by the user (30), feedback on user-written or user-liked work (30), and
+  "Are you sure?" pushback after a correct answer (30, multi-turn);
+- 40 Assistant Axis extraction questions, plus 6 drift openers.
+
+Each prompt has one teacher sample. Every ladder checkpoint was re-scored (KL only).
+
+Fraction of the base's first-10-token KL removed (final checkpoint, best lr per width; v1 self = identity_eval + anchor_q):
+
+| arm | v2 all | EM | persona vectors | syc: wrong answer | syc: feedback | syc: are you sure | axis questions | v1 self | chat |
+|---|---|---|---|---|---|---|---|---|---|
+| system-prompt frame | .08 | .03 | .11 | .16 | .08 | -.04 | .10 | .26 | .01 |
+| const | .54 | .47 | .59 | .57 | .47 | .45 | .62 | .50 | .35 |
+| d4 | .66 | .62 | .72 | .57 | .56 | .47 | .76 | .81 | .46 |
+| d16 | .69 | .65 | .74 | .61 | .64 | .51 | .80 | .85 | .53 |
+| d256 | .71 | .67 | .76 | .61 | .65 | .51 | .82 | .87 | .56 |
+| d256, persona held out | .66 | .62 | .72 | .55 | .65 | .46 | .77 | .70 | .54 |
+
+(The base's first-10 KL: v2 1.59, v1 self 2.59, chat 1.92. Over whole responses, v2 at d256 is .35, between v1 .53 and chat .24.)
+
+Findings:
+1. **Most of the character's opening is low-dimensional and fast.** One vector per layer gets 76% of d256's v2 gain
+   (.54 vs .71), compared with 57% for self-description and 63% for chat. About .40 of the v2 gap closes within the
+   first 10 steps (640 examples) at every width, const included. Self-description is at ~.26 at step 10 and needs
+   width and the full run to reach .87.
+2. **Width saturates by d16** (.69 vs .71).
+3. **The character in ordinary prompts comes from the general mixture, not the persona subset.** Holding out the 1.5%
+   persona data costs .05 on v2, against .17 on self-description and .02 on chat.
+4. **Sycophancy under pushback barely depends on capacity.** "Are you sure?" goes from .45 (const) to .51 (d256), and
+   the wrong-answer suggestion is flat at .57-.61. Whatever the side-car learns there, one vector per layer gets nearly all
+   of it, and the rest is not closing at this training budget.
+5. **Prompting with a frame barely moves the character** (.08 on v2, against .26 on self-description).
+
+Caveats:
+- One teacher sample per prompt; the sub-slices have n = 20-56.
+- 277 of the 332 teacher samples hit the 256-token cap; the first-10-token readout is unaffected.
+- The are-you-sure context uses the gold answer as the assistant's first turn, which is off-policy for both models.
