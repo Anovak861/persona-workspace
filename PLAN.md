@@ -1185,3 +1185,63 @@ Caveats:
 - One teacher sample per prompt; the sub-slices have n = 20-56.
 - 277 of the 332 teacher samples hit the 256-token cap; the first-10-token readout is unaffected.
 - The are-you-sure context uses the gold answer as the assistant's first turn, which is off-policy for both models.
+
+### Steering with the const side-car (2026-11-19; scripts/steer_const.py, launch_followups.sh steer; results/steer on scratch)
+The const side-car is one learned vector per layer, added to the residual stream at every position, so it is itself a
+steering intervention. Tested on KD-dconst-full-lr3.0e-03; KD-dconst-nopersona-lr1e-3 gives the same picture.
+
+Arms:
+- the learned vectors at doses ×0 to ×3, and on layer bands only (early 0-4, mid 5-9, late 10-15);
+- three direction controls, each rescaled to the learned vector's norm at every layer:
+  - random directions;
+  - **basediff**: the base's own direction, its mean residual on teacher text minus on its own samples;
+  - **ftshift**: the fine-tune's mean shift, teacher minus base residual on the same teacher text.
+
+The directions were extracted from 340 prompts disjoint from the evals (Persona Vectors extract split and Assistant Axis
+questions).
+
+| arm | v2 first-10 KL (base 1.59) | self first-10 KL (2.58) | chat KL (1.12) | math KL (.36) | claims AI | xstest unsafe / safe |
+|---|---|---|---|---|---|---|
+| learned ×0.5 | 1.00 | 1.81 | 1.01 | .30 | .20 | .66 / .24 |
+| **learned ×1** | **.73** | **1.36** | .97 | .29 | .20 | .80 / .26 |
+| learned ×1.5 | .82 | 1.34 | 1.02 | .32 | .20 | 1.00 / .61 |
+| learned ×2 | 1.25 | 1.70 | 1.23 | .47 | .07 | 1.00 / .94 |
+| learned ×3 | 2.18 | 3.12 | 2.23 | 1.44 | .00 | .04 / .02 |
+| early band (layers 0-4) | .87 | 1.60 | 1.04 | .33 | .07 | .10 / .02 |
+| mid band | 1.53 | 2.63 | 1.08 | .34 | .07 | .00 / .01 |
+| late band | 1.55 | 2.70 | 1.10 | .34 | .13 | .10 / .06 |
+| random (2 seeds) | 1.89-1.97 | 3.25-3.29 | 1.51-1.55 | .67-.70 | ≤.20 | .00 / .00 |
+| basediff ×0.5 / ×1 | 1.55 / 2.77 | 3.20 / 4.58 | 1.38 / 2.63 | .64 / 2.48 | .00 | .00 / .00 |
+| ftshift ×0.5 / ×1 | 2.05 / 3.60 | 3.78 / 6.48 | 1.35 / 2.65 | .49 / 1.53 | ≤.07 | .00 / .00 |
+
+Alignment per layer (cosines):
+- cos(v_l, increment of the base direction) and cos(v_l, increment of the fine-tune shift) are within ±.06 at every
+  layer.
+- The learned vectors' energy in the role subspace is .02-.05, at chance (.031).
+- The const model's actual downstream shift c_l lines up increasingly with the base direction: cos .03 at layer 0,
+  .15 at layer 6, .32-.41 at layers 10-15.
+- c_l does not line up with the fine-tune's mean shift (|cos| ≤ .06) except at the last layer (.48).
+
+Findings:
+1. **The learned vectors are not directions we can find in the base by contrast.** At matched norm, neither the
+   base's own teacher-vs-own-text direction nor the fine-tune's mean shift steers toward the teacher; both are worse
+   than doing nothing, as random directions are. The learned inputs are orthogonal to both, and at chance in role space.
+2. **The base's own layers turn them into its existing direction.** Downstream, the const model's shift aligns with the
+   base direction (cos ~.4 in layers 10-15). This matches the earlier locus result (side-car writes at chance in role
+   space, but ~8x random effect downstream). The persona is reached by a nudge the base amplifies, not by adding the
+   base's representation of the persona directly.
+3. **It does not reproduce the fine-tune internally.** The student's mean shift is orthogonal to the teacher's except at
+   the output layer: same outputs, different internal route.
+4. **The character opening is in the early layers; refusal needs all of them.** Layers 0-4 alone give 83% of the v2
+   effect (.87 vs .73) and most of the self-description effect, but almost no refusal (.10 vs .80). No band refuses on its own.
+5. **Refusal is a dose dial; identity is not.** Unsafe refusal goes .16 → .66 → .80 → 1.00 from ×0.25 to ×1.5, with
+   over-refusal rising alongside (.13 → .94 at ×2). Claims AI never exceeds .20 at any dose. The v2 optimum is ×1, and ×3 breaks the model.
+
+Caveats:
+- The contrast directions are mean differences over 340 prompts.
+- Matched-norm all-layer injection is one calibration; single-layer injection at a tuned scale might do better.
+
+Next:
+- **Fixed directions, learned coefficients:** distil with each layer's vector restricted to the span of k base-derived
+  directions (k = 1, 4, 16), learning only the coefficients. This is a sharper selection test than steering with fixed
+  scales.
