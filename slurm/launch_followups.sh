@@ -24,6 +24,7 @@
 #   variants      side-car variants (1B): constant write (one vector per layer; 100k SFT, two lrs) and side-car with its
 #                 own causal attention (100k SFT vs A1; and the full S1 + D4c recipe vs D4c)
 #   big7b         bigger base (OLMo-2 7B, frozen): 100k SFT side-car without / with attention, same d_side as 1B
+#   steer         const side-car vectors as steering: dose, layer bands, matched-norm controls (steer_const.py)
 #   pv2           re-score the distill ladder on the persona_v2 slice (make_persona_v2.py), KL only
 #   distill       capacity ladder (1B): side-cars of d_side const/1/4/16/64/256 distilled from OLMo-2 1B DPO on 100k
 #                 Tulu examples (two lrs), plus the same with persona examples held out; module checkpoints during
@@ -318,6 +319,13 @@ pv2)  # re-score the ladder on persona_v2 (ordinary prompts where the character 
         arms=$(for r in $CK/KD-d$d-*; do printf -- "--arm %s " $r; done)
         echo "d$d $(sb --job-name=pws-pv2-d$d $PG --gres=gpu:1 --mem=96G --time=06:00:00 --dependency=afterok:$sl \
             $E $arms)"
+    done ;;
+steer)  # const side-car as steering vectors: dose, layer bands, matched-norm random / base-derived / fine-tune-shift
+    O=$R/steer; mkdir -p $O
+    PG="--partition=preempt --exclude=bhg0045,bhg0046,bhg0047,bhg0048 --requeue"
+    for n in KD-dconst-full-lr3.0e-03 KD-dconst-nopersona-lr1e-3; do
+        echo "$n $(sb --job-name=pws-steer $PG --gres=gpu:1 --mem=96G --time=04:00:00 slurm/py.sbatch \
+            scripts/steer_const.py --run $CK/$n --out $O/$n.json)"
     done ;;
 *) echo "unknown section $1"; exit 1 ;;
 esac
