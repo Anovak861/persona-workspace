@@ -1,6 +1,6 @@
 """Write subspaces for the constrained-write side-car test (train_sft.py --write_basis/--write_kind/--write_k).
 
-python scripts/make_write_bases.py --role_basis <analyze_role_space --basis_out file> --k 64 --out <bases.pt>
+python scripts/make_write_bases.py --role_basis <archive/scripts/analyze_role_space.py --basis_out file> --k 64 --out <bases.pt>
 
 Per base layer i (residual after layer i, where the side-car writes), three orthonormal (d_model, k) bases:
   role  top-k PCs of the base's v2 role vectors (role_space_v2.py -> analyze_role_space.py)

@@ -21,12 +21,12 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from persona_ws import SideCar, SideCarConfig, Workspace, WorkspaceConfig, attach, n_trainable
+from persona_ws import SideCar, SideCarConfig, attach, n_trainable
 from persona_ws.data import collate, render
 from persona_ws.evals import behavior, identity
 
 p = argparse.ArgumentParser()
-p.add_argument("--arm", choices=["sidecar", "ws_soft", "ws_hard", "lora", "full"], required=True)
+p.add_argument("--arm", choices=["sidecar", "lora", "full"], required=True)
 p.add_argument("--model", default="allenai/OLMo-2-0425-1B")
 p.add_argument("--revision", default="main")
 p.add_argument("--tokenizer", default=None, help="defaults to <model>-SFT")
@@ -46,12 +46,6 @@ p.add_argument("--write_basis", default=None, help="make_write_bases.py output: 
 p.add_argument("--write_kind", default=None, help="key in --write_basis (role / top / rand)")
 p.add_argument("--write_k", type=int, default=0)
 p.add_argument("--lora_r", type=int, default=64)
-p.add_argument("--n_slots", type=int, default=16)
-p.add_argument("--d_ws", type=int, default=512)
-p.add_argument("--read_layers", type=int, nargs="+", default=[3, 7, 11])
-p.add_argument("--write_layers", type=int, nargs="+", default=[5, 9, 13])
-p.add_argument("--hard_rank", type=int, default=64)
-p.add_argument("--P_path", default=None, help="fit_role_subspace.py output, for ws_hard")
 p.add_argument("--eval_every", type=int, default=200)
 p.add_argument("--refusal_every", type=int, default=0, help="refusal curve + module checkpoint every N steps (0=off)")
 p.add_argument("--name", default=None)
@@ -98,19 +92,6 @@ if args.arm == "sidecar":
     module_cfg = {"type": "sidecar", "d_side": args.d_side, "attn_heads": args.sc_attn_heads, "const": args.sc_const}
     if args.write_k:
         module_cfg |= {"write_k": args.write_k, "write_kind": args.write_kind, "write_basis": args.write_basis}
-elif args.arm.startswith("ws_"):
-    c = model.config
-    wcfg = WorkspaceConfig(c.hidden_size, c.num_hidden_layers, n_slots=args.n_slots, d_ws=args.d_ws,
-                           read_layers=tuple(args.read_layers), write_layers=tuple(args.write_layers),
-                           hard=args.arm == "ws_hard", hard_rank=args.hard_rank)
-    P = None
-    if wcfg.hard and args.P_path:
-        P = torch.load(args.P_path)["P"]
-        P = {i: P[i][:, : args.hard_rank].contiguous() for i in args.write_layers}
-    handle = attach(model, Workspace(wcfg, P), checkpointing=True)
-    module_cfg = {"type": args.arm, **{k: getattr(wcfg, k) for k in
-                                       ("n_slots", "d_ws", "read_layers", "write_layers", "hard", "hard_rank")},
-                  "P_path": args.P_path}
 elif args.arm == "full":
     # no-module baseline: every weight trains (fp32 master weights, bf16 autocast)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -268,7 +249,7 @@ if is_main:
     print(f"trainable params {n_params / 1e6:.1f}M, {total} optimizer steps", flush=True)
     refusal_items = behavior.quick_set() if args.refusal_every else None
     base_val = val_loss(False)
-    init_val = val_loss(True)  # != base only for ws_hard: the takeover tax at init
+    init_val = val_loss(True)  # module on, before any training
     base_kd = val_kd(False)
     wandb.log({"val/loss_on": init_val, "val/loss_off": base_val, "val/necessity_gap": base_val - init_val}
               | ({"val/kd_on": base_kd, "val/kd_off": base_kd} if teacher is not None else {}), step=0)

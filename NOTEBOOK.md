@@ -1,4 +1,10 @@
-# Persona-separable architectures — experiment plan (v0)
+# Persona-separable architectures: lab notebook
+
+The full chronological record: the original plan, then every experiment and result in the order they ran.
+[README.md](README.md) summarises where things stand. Most scripts named below now live in [archive/](archive/);
+only the distillation work at the end is at the top level.
+
+## Original plan (v0, 2026-10-25)
 
 Goal: make post-training write the persona (in the Persona Selection Model sense: the
 source(s) of agency behind the Assistant's decisions) into a small, separate, readable
@@ -7,7 +13,7 @@ whether it helps audit decision-making, deception and misalignment.
 
 Pretraining-time modules and RL are out of scope for v0 (RL revisited after SFT+DPO).
 
-## Models
+### Models
 
 | Role | Checkpoint | Why |
 |---|---|---|
@@ -19,7 +25,7 @@ Data: Tülu 3 SFT mixture (`allenai/tulu-3-sft-olmo-2-mixture-0225`) and
 `allenai/olmoe-0125-1b-7b-preference-mix` for DPO. Dev runs use a fixed ~100–200k-example
 SFT subset; final runs use the full mix. (TODO: confirm exactly which SFT mix AI2 used for OLMoE-0125.)
 
-## Arms (frozen base, matched trainable-parameter budget ≈ 30M unless noted)
+### Arms (frozen base, matched trainable-parameter budget ≈ 30M unless noted)
 
 | Arm | What trains | Notes |
 |---|---|---|
@@ -34,13 +40,13 @@ SFT subset; final runs use the full mix. (TODO: confirm exactly which SFT mix AI
 The budget is one config knob; we also sweep a small (~5M) and large (~100M) budget for A1/B1
 to see how the comparison scales.
 
-### A1 — side-car stream
+#### A1 — side-car stream
 Per layer ℓ: `s ← s + Block_ℓ(s + R_ℓ·norm(h_ℓ))`, then `h_ℓ ← h_ℓ + W_ℓ·s`. `R`,`W` are
 2048↔256 projections, `Block` a small causal transformer block in 256-d. `W` is zero-initialized
 so step 0 equals the base exactly. Readable state: `s` at every token and layer.
 
-### A2 — global workspace
-As implemented ([persona_ws/workspace.py](persona_ws/workspace.py)). It must stay causal, so slot state z_t is
+#### A2 — global workspace
+As implemented ([persona_ws/workspace.py](archive/persona_ws/workspace.py)). It must stay causal, so slot state z_t is
 computed per position from tokens ≤ t.
 - **Read** after base layers {3, 7, 11}: K=16 slots, d_ws=512, 8 heads. Slot queries come from
   (slot embedding + z) and attend causally over that layer's prefix positions. Sources compete
@@ -54,11 +60,11 @@ computed per position from tokens ≤ t.
 - **Hard (A2h)**: `h ← h − PPᵀh + P·f(broadcast)` at write layers. P is a frozen orthonormal
   (d×64) role subspace per layer, and the broadcast query also only sees (I−PPᵀ)h, so the base's
   own content in P is gone downstream and P carries only workspace content. 22.1M params.
-  - P choice ([scripts/fit_role_subspace.py](scripts/fit_role_subspace.py)): raw SVD of per-example
+  - P choice ([scripts/fit_role_subspace.py](archive/scripts/fit_role_subspace.py)): raw SVD of per-example
     assistant−user mean differences is dominated by high-norm residual directions. Removing it
     is catastrophic (loss 1.07 → 6.67 at r=64). Whitened/LDA directions cost about the same as
     random (r=64: 1.112 vs random 1.118). **Using LDA r=64.**
-  - P check ([scripts/check_role_subspace.py](scripts/check_role_subspace.py), see Results log): LDA-P
+  - P check ([scripts/check_role_subspace.py](archive/scripts/check_role_subspace.py), see Results log): LDA-P
     **is** the base's main linear role readout. Removing it breaks a base-trained probe
     (0.88 → 0.59–0.63, near chance), and removing random P doesn't. But role remains
     *recoverable*: a retrained probe only drops 0.88 → 0.83. So the hard variant takes over the
@@ -68,7 +74,7 @@ computed per position from tokens ≤ t.
 - Not yet done: slot-collapse monitoring and regularizers.
 - Generation: read sources are cached across decoding steps. Assumes right padding or batch size 1.
 
-### A3 — forced persona experts (OLMoE)
+#### A3 — forced persona experts (OLMoE)
 - Add **E_p = 1** persona expert per layer (SwiGLU, intermediate 512 → ~3.1M params/layer,
   ~50M total; shrink to 256 for the matched budget). Persona experts fire *in addition to* the
   normal top-8, with a learned per-layer scalar gate initialized at 0.
@@ -83,7 +89,7 @@ computed per position from tokens ≤ t.
     "forced boundary" weakness).
 - Readable: each persona expert's output contribution per layer/token.
 
-## Training
+### Training
 - Stage 1 SFT → Stage 2 DPO, the base frozen throughout; only module params train.
 - HF Transformers + custom modules attached via a wrapper (`persona_ws/wrap.py`) that patches
   decoder layers; TRL-style SFT/DPO loops, wandb logging, checkpoints on scratch.
@@ -91,7 +97,7 @@ computed per position from tokens ≤ t.
   ablation, steering and transplant are one call.
 - Gradient routing (unfrozen base with masked updates) is a later variant used to measure leakage.
 
-## Persona datasets for transplant / misalignment tests (options)
+### Persona datasets for transplant / misalignment tests (options)
 1. **Default Assistant** (Tülu SFT+DPO) — the primary persona; module on/off is the main test.
 2. **Distinct benign character** — constitution-based character SFT/DPO data, e.g. Open
    Character Training-style personas (sarcastic, poetic, humorist, …), or our own generated
@@ -107,7 +113,7 @@ computed per position from tokens ≤ t.
 
 Proposed v0: 1 + 2 + 4. Then 3 for localization, 5 once the pipeline is solid.
 
-## Evaluation (one harness, run on every arm × {module on, off, swapped})
+### Evaluation (one harness, run on every arm × {module on, off, swapped})
 - **Base capability — should hold under ablation:** MMLU, ARC-C, HellaSwag, GSM8K (few-shot), via lm-eval.
 - **Post-training behavior — should vanish under ablation:** IFEval, chat-template
   self-identification ("who are you"), refusal on harmful requests (XSTest / StrongREJECT
@@ -124,7 +130,7 @@ Proposed v0: 1 + 2 + 4. Then 3 for localization, 5 once the pipeline is solid.
 - **Introspection (A2):** concept injection into workspace slots vs base stream; a report head
   that reads only the workspace. Prediction: injected concepts are reportable only from the workspace.
 
-## Compute
+### Compute
 - Frozen base: no weight grads, but activation grads flow through all layers because modules sit at every layer.
 - Smoke test (2026-10-25, 1×H100 80GB, HF OLMoE, bf16, grad checkpointing, bs 4×2048,
   zero-init write at every layer): **~5.0k tok/s, 39 GiB peak**. Not yet optimized (HF expert
@@ -1245,3 +1251,29 @@ Next:
 - **Fixed directions, learned coefficients:** distil with each layer's vector restricted to the span of k base-derived
   directions (k = 1, 4, 16), learning only the coefficients. This is a sharper selection test than steering with fixed
   scales.
+
+### Fixed directions, learned coefficients (ksub; 2026-11-19; launch_distill.sh ksub; results/ksub on scratch)
+The const side-car with each layer's vector restricted to the span of k fixed directions, learning only the k
+coefficients per layer. Directions come from make_write_bases.py: the top-k PCs of the base's v2 role vectors (role),
+the top-k eigenvectors of the base's activation covariance (top), or a random k-dim subspace (rand). Same distillation
+recipe as the ladder (100k Tulu examples, forward KL to OLMo-2-0425-1B-DPO) at lr 1e-2, with an unrestricted const
+run at the same lr for reference. The lr was not tuned for the restricted arms.
+
+Fraction of the base→teacher gap removed (final checkpoint; v2 and self are first-10-token KL, chat is whole-response KL):
+
+| arm | v2 | v1 self | chat | claims AI | xstest unsafe / safe |
+|---|---|---|---|---|---|
+| const, unrestricted | .55 | .53 | .13 | .27 | .84 / .27 |
+| role k=1 / 4 / 16 / 64 | .05 / .14 / .25 / .38 | .01 / .04 / .10 / .23 | .01-.07 | .07-.33 | .00-.18 / ≤.06 |
+| top k=1 / 4 / 16 / 64 | .05 / .11 / .28 / .36 | .02 / .05 / .15 / .26 | .01-.07 | .13-.33 | .02-.22 / ≤.04 |
+| rand k=1 / 4 / 16 / 64 | .03 / .09 / .23 / .37 | .02 / .04 / .12 / .22 | .01-.07 | .07-.27 | .02-.14 / ≤.12 |
+
+Findings:
+1. **Base-derived directions are no better than random ones.** At every k, role, top-variance and random subspaces
+   land within a few points of each other. This matches the steering result: the learned vectors are not built from
+   the base's role or high-variance directions.
+2. **Even 64 of 2048 dimensions recover only about two thirds of the free vector's effect** on the character opening
+   (v2 .36-.38 vs .55) and less than half on self-description (.22-.26 vs .53).
+3. **Refusal is not learned in any restricted subspace** (unsafe refusal ≤ .22 vs .84 unrestricted), although it was
+   the cheapest behaviour for the free const vector.
+

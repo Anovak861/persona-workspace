@@ -7,7 +7,6 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from .core import attach
 from .sidecar import SideCar, SideCarConfig
-from .workspace import Workspace, WorkspaceConfig
 
 
 def load_arm(spec, device="cuda", dtype=torch.bfloat16):
@@ -34,13 +33,8 @@ def load_arm(spec, device="cuda", dtype=torch.bfloat16):
         handle = attach(model, SideCar(SideCarConfig(c.hidden_size, c.num_hidden_layers, d_side=m["d_side"],
                                                     write_k=m.get("write_k", 0), attn_heads=m.get("attn_heads", 0),
                                                     const=m.get("const", False))))
-    else:
-        wcfg = WorkspaceConfig(c.hidden_size, c.num_hidden_layers, n_slots=m["n_slots"], d_ws=m["d_ws"],
-                               read_layers=tuple(m["read_layers"]), write_layers=tuple(m["write_layers"]),
-                               hard=m["hard"], hard_rank=m["hard_rank"])
-        # P is a saved buffer; a placeholder of the right shape is overwritten by load()
-        P = {i: torch.zeros(c.hidden_size, m["hard_rank"]) for i in wcfg.write_layers} if wcfg.hard else None
-        handle = attach(model, Workspace(wcfg, P))
+    else:  # workspace arms (ws_soft / ws_hard) live in archive/; load them from the commit they ran at
+        raise ValueError(f"unknown module type {m['type']!r}")
     if handle is not None:
         handle.load(os.path.join(spec, "persona.pt"))
     if os.path.exists(os.path.join(spec, "base.pt")):  # base weights retrained by finetune.py --train base/all

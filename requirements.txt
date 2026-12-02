@@ -1,0 +1,8 @@
+# versions the results were produced with (Python 3.11, CUDA 12.6)
+torch==2.7.1
+transformers==4.57.6
+datasets==5.0.1
+peft==0.21.2
+wandb==0.31.0
+pyyaml==6.0.3
+pytest==9.1.1
