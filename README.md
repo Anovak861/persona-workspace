@@ -1,7 +1,7 @@
 # Persona workspace
 
 Can the persona that post-training gives a language model live in a small, separate module on top of a
-frozen pretrained base, where it can be read, switched off and swapped?
+frozen pretrained base, where it can be more easily read, switched off and swapped?
 
 This repo trains such a module: a **side-car**, a narrow stream that reads the frozen base's residual stream after
 every layer and writes back into it. The write starts at zero, so an untrained side-car leaves the base unchanged.
