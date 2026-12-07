@@ -30,19 +30,19 @@ The last two are rates.
 (emergent-misalignment questions, persona-vector trait questions, sycophancy probes, Assistant Axis questions).
 "Self-description" is questions about the model itself.
 
-- **Refusal is nearly free.** One vector per layer reaches the teacher's refusal rate on unsafe prompts within 20
-  steps. It over-refuses safe prompts, and that falls with width.
+- **Refusal is fairly easily learned.** One vector per layer reaches the teacher's refusal rate on unsafe prompts within 20
+  steps. It over-refuses safe prompts, but that falls with width.
 - **Most of the character is low-dimensional.** One vector per layer gets three quarters of the widest side-car's
   effect on ordinary prompts, and width stops helping by d = 16.
 - **Self-identification needs width and specific data.** It needs d ≥ 4, and holding out the 1.5% of training
-  examples about the model itself halves it. The rest of the character barely depends on those examples.
+  examples about the model itself halves it. The rest of the character barely depends on those examples. I'd like to look into this result more. 
 - **The learned vectors are not directions found in the base.** At matched norm, the base's own
   teacher-vs-self direction and the fine-tune's mean shift both do worse than no intervention. Restricting each
   layer's vector to the span of k fixed directions (the base's role directions, its highest-variance directions, or
   random ones) gives the same result for all three, and even k = 64 recovers only about two thirds of the free
-  vector's effect. The base's later layers turn the learned nudge into its own direction downstream.
+  vector's effect. The base's later layers turn the learned write to the residual stream into its own direction downstream.
 
-Caveats: a 1B model; one teacher sample per prompt; the runs are undertrained (a 3× higher learning rate is better at
+Potential confounders: a 1B model, one teacher sample per prompt, the runs are undertrained (a 3× higher learning rate is better at
 every width). [NOTEBOOK.md](NOTEBOOK.md) has the full tables, training dynamics and the steering experiments, from
 "Distillation capacity ladder" onwards.
 
